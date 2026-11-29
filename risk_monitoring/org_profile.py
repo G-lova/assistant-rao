@@ -55,7 +55,11 @@ def _price(c: Dict[str, Any]) -> float:
 
 
 def _top(contracts: Sequence[Dict[str, Any]], inn_key: str, name_key: str, n: int = 5) -> List[Dict[str, Any]]:
-    """Крупнейшие контрагенты: число контрактов, сумма, доля по числу."""
+    """Крупнейшие контрагенты: число контрактов, сумма, доля по числу (``share``) и по сумме (``share_sum``).
+
+    29.11.2026: у ФГБУ «Роспатриотцентр» крупнейший поставщик — 32 % контрактов, но 73 % суммы (HHI 5 334);
+    резюме по доле по числу писало «треть соглашений».
+    """
     by: Dict[str, Dict[str, Any]] = {}
     for c in contracts:
         inn = str(c.get(inn_key) or "").strip()
@@ -65,9 +69,11 @@ def _top(contracts: Sequence[Dict[str, Any]], inn_key: str, name_key: str, n: in
         b["contracts"] += 1
         b["sum"] += _price(c)
     total = sum(b["contracts"] for b in by.values())
+    total_sum = sum(b["sum"] for b in by.values())
     out = sorted(by.values(), key=lambda b: (b["contracts"], b["sum"]), reverse=True)[:n]
     for b in out:
         b["share"] = _share(b["contracts"], total)
+        b["share_sum"] = round(b["sum"] / total_sum, 3) if total_sum > 0 else None
         b["sum"] = round(b["sum"], 2)
     return out
 
@@ -259,6 +265,7 @@ def customer_section(contracts: Sequence[Dict[str, Any]], black: Sequence[Dict[s
     m["with_supplier"] = len(with_supplier)
     m["hhi"] = _hhi(with_supplier, "supplier_inn")
     m["top_supplier_share"] = top[0]["share"] if top else None
+    m["top_supplier_share_sum"] = max((t.get("share_sum") or 0 for t in top), default=None) if top else None
     repeated = {code: n for code, n in _risk_codes(contracts).items() if n >= settings.REPEAT_RISK_MIN}
     m["repeated_risks"] = dict(sorted(repeated.items(), key=lambda kv: -kv[1]))
     black_contracts = [(c, b) for c in with_supplier for b in _black_on(c, black)]
@@ -311,8 +318,17 @@ def customer_section(contracts: Sequence[Dict[str, Any]], black: Sequence[Dict[s
         if model["quality_index"] is not None:
             sec["quality_index"] = model["quality_index"]
             sec["score"] = model["score"]
-            sec["zone"] = model["zone"]
+            sec["zone"] = capped_zone(model["zone"], sec["metrics"], settings)
+            if sec["zone"] != model["zone"]:
+                sec["zone_reason"] = (f"зона {model['zone']} по сводному показателю понижена: в красной зоне "
+                                      f"{sec['metrics']['red_zone']} из {sec['metrics']['analyzed']} оценённых закупок")
             sec["delta"] = round(model["score"] - previous_score, 1) if previous_score is not None else None
+            # признаки по совокупности закупок в балл модели качества не входят (CUSTOMER_BEHAVIOUR_WEIGHT): их вклад
+            # — в поведенческий балл, а score_contribution у рисков показывал вклад в балл, которого нет (29.11.2026)
+            if not settings.CUSTOMER_BEHAVIOUR_WEIGHT:
+                for r in sec["risks"]:
+                    r["behaviour_contribution"] = r.get("score_contribution")
+                    r["score_contribution"] = 0.0
         else:
             # Псвод не посчитан — заказчик не оценён: зона по поведенческому баллу почти всегда «зелёная» и вводила
             # в заблуждение (14 из 154 заказчиков прода, 05.11.2026); поведенческий балл остаётся в behaviour_score
@@ -420,6 +436,22 @@ def _stage_weight(r: Dict[str, Any], settings: Any) -> float:
 def _has_contract(c: Dict[str, Any]) -> bool:
     """Контракт по закупке заключён (номер контракта или цена контракта в данных ЕИС)."""
     return bool(c.get("contract_number")) or cp.num(c.get("contract_price")) is not None
+
+
+def capped_zone(zone: Optional[str], metrics: Dict[str, Any], settings: Any) -> Optional[str]:
+    """Зона заказчика с учётом доли его закупок в красной зоне.
+
+    Сводный показатель весит этапы (заключение 0,2, исполнение 0,5, приёмка 0,3), а риски документации почти все
+    приходятся на заключение: у ФГБУ «Роспатриотцентр» (29.11.2026) — зелёная зона при 22 из 51 оценённой закупки в
+    красной зоне. Если таких закупок не меньше ``CUSTOMER_RED_SHARE_CAP`` (и оценённых — не меньше
+    ``ORG_MIN_CONTRACTS``), зона не выше жёлтой.
+    """
+    cap = getattr(settings, "CUSTOMER_RED_SHARE_CAP", None)
+    analyzed = metrics.get("analyzed") or 0
+    share = metrics.get("red_zone_share")
+    if zone == "green" and cap and share is not None and analyzed >= settings.ORG_MIN_CONTRACTS and share >= cap:
+        return "yellow"
+    return zone
 
 
 def quality_zone(q: Optional[float], zones: Sequence[float]) -> Optional[str]:
@@ -551,14 +583,20 @@ def resume_facts(role: str, section: Dict[str, Any], settings: Any) -> List[str]
         facts.append(f"Закупок, у которых способ в данных не указан: {m['method_unknown']} (это не означает закупку "
                      "без конкурса).")
     if m["single_application_share"] is not None:
-        facts.append(f"Конкурентных закупок с одной заявкой: {m['single_application']} ({_pct(m['single_application_share'])}).")
+        # с готовой оценкой относительно порога: модель называла 7,6 % «высокой долей» (29.11.2026)
+        level = ("выше" if m["single_application_share"] >= settings.CUSTOMER_LOW_COMPETITION_SHARE else "ниже")
+        facts.append(f"Конкурентных закупок с одной заявкой: {m['single_application']} ({_pct(m['single_application_share'])}"
+                     f" — {level} порога низкой конкуренции {_pct(settings.CUSTOMER_LOW_COMPETITION_SHARE)}).")
     if m["avg_discount_pct"] is not None:
         facts.append(f"Среднее снижение цены победителем {m['avg_discount_pct']} %; снижение ≥ {settings.DEMPING_PCT} % "
                      f"(антидемпинговые меры) — закупок: {m['demping']} из тех, где снижение известно.")
     if m["modified"] or m["terminated"]:
         facts.append(f"Контрактов изменено: {m['modified']}, расторгнуто: {m['terminated']}.")
     if m["penalties"]:
-        facts.append(f"Контрактов с начисленными неустойками: {m['penalties']}.")
+        # dataset.contract.penalty_fact: в XML контракта ЕИС есть payingPenaltiesInfo — просрочка и расчёт пеней
+        # (ответ разработчика 29.11.2026); раньше — «с начисленными неустойками»
+        facts.append(f"Контрактов, по которым в ЕИС есть сведения о просрочке и расчёте пеней: {m['penalties']} из "
+                     f"{m['with_contract']}.")
     cm = m.get("complaints")
     if cm and cm["total"]:
         if role == "customer":
@@ -595,9 +633,17 @@ def resume_facts(role: str, section: Dict[str, Any], settings: Any) -> List[str]
             facts.append(f"Контрагентов: {len(top)}; у нескольких одинаковое число контрактов — ни один не преобладает.")
         else:
             t = top[0]
-            facts.append(f"Крупнейший {other} — {t['name'] or t['inn']}: {t['contracts']} из {linked} контрактов ({_pct(t['share'])}).")
+            by_sum = max(top, key=lambda x: x.get("share_sum") or 0)
+            line = f"Крупнейший {other} — {t['name'] or t['inn']}: {t['contracts']} из {linked} контрактов ({_pct(t['share'])})"
+            if by_sum is t and t.get("share_sum") is not None:
+                line += f", {_pct(t['share_sum'])} суммы контрактов"
+            elif by_sum.get("share_sum") is not None:
+                line += f"; по сумме крупнейший — {by_sum['name'] or by_sum['inn']}: {_pct(by_sum['share_sum'])} суммы"
+            facts.append(line + ".")
     if m.get("analyzed"):
-        facts.append(f"Проанализировано закупок: {m['analyzed']}, средний балл {m['avg_score']}, в красной зоне {m['red_zone']}.")
+        facts.append(f"Проанализировано по документам закупок: {m['analyzed']} из {n}, средний балл {_num(m['avg_score'])}, "
+                     f"в красной зоне {m['red_zone']}" + (f" ({_pct(m['red_zone_share'])} оценённых)"
+                                                          if m.get("red_zone_share") is not None else "") + ".")
     if section["risks"]:
         facts.append("Признаки риска: " + "; ".join(f"{r['title']}: {r['description']}" if r.get("description") else str(r["title"])
                                                    for r in section["risks"][:4]) + ".")
@@ -620,6 +666,10 @@ def resume_facts(role: str, section: Dict[str, Any], settings: Any) -> List[str]
                      + "; ".join(parts) + ".")
         if section.get("behaviour_score"):
             facts.append(f"Поведенческие признаки по совокупности закупок оценены отдельно: {_num(section['behaviour_score'])}.")
+        if section.get("zone_reason"):
+            # противоречие называется прямо, чтобы модель не сгладила его в «высокое качество, низкий риск»
+            facts.append(f"Сводный показатель высокий, но в красной зоне {m['red_zone']} из {m['analyzed']} оценённых "
+                         "закупок (риски документации на этапе заключения) — зона понижена до жёлтой.")
     if section.get("zone"):
         facts.append(f"Балл риска {_num(section['score'])} ({zones.get(section['zone'], section['zone'])}).")
     else:

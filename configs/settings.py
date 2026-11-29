@@ -337,6 +337,9 @@ ORG_PUSH_ENABLED = True
 # "aggregate" — прежний балл только по поведенческим рискам заказчика
 CUSTOMER_SCORE_MODEL = "quality"
 CUSTOMER_QUALITY_ZONES = (70, 85)
+# Зона заказчика не выше жёлтой, если в красной зоне не меньше этой доли оценённых закупок (при оценённых
+# ≥ ORG_MIN_CONTRACTS): у Роспатриотцентра (29.11.2026) — зелёная при 22 из 51 в красной зоне. None — без ограничения
+CUSTOMER_RED_SHARE_CAP = 0.25
 CUSTOMER_QUALITY_BLOCKS = (
     {"name": "conclusion", "title": "заключение контрактов", "weight": 0.2, "applies": "all", "indicators": (
         ("P11", "обоснованность НМЦК", 0.20, ("FIN-001", "FIN-002", "FIN-013", "FIN-015")),
