@@ -5,21 +5,22 @@ import unittest
 
 from risk_monitoring import org_profile as op
 
-SETTINGS = types.SimpleNamespace(ORG_MIN_CONTRACTS=5, CUSTOMER_RED_SHARE_CAP=0.25, CUSTOMER_LOW_COMPETITION_SHARE=0.5,
+SETTINGS = types.SimpleNamespace(ORG_MIN_CONTRACTS=5, CUSTOMER_RED_SHARE_ALERT=0.25, CUSTOMER_LOW_COMPETITION_SHARE=0.5,
                                  DEMPING_PCT=25)
 
 
-class CappedZoneTest(unittest.TestCase):
-    """Зелёная зона понижается до жёлтой, если в красной зоне ≥ 25 % оценённых закупок."""
+class RedShareAlertTest(unittest.TestCase):
+    """Зона не меняется; при ≥ 25 % красных закупок и зелёной зоне — предупреждение."""
 
-    def test_cap(self):
-        """22 из 51 — жёлтая; 5 из 51 — зелёная; мало оценённых — без изменений; выключено — без изменений."""
-        self.assertEqual(op.capped_zone("green", {"analyzed": 51, "red_zone_share": 0.431}, SETTINGS), "yellow")
-        self.assertEqual(op.capped_zone("green", {"analyzed": 51, "red_zone_share": 0.098}, SETTINGS), "green")
-        self.assertEqual(op.capped_zone("green", {"analyzed": 3, "red_zone_share": 0.67}, SETTINGS), "green")
-        self.assertEqual(op.capped_zone("red", {"analyzed": 51, "red_zone_share": 0.431}, SETTINGS), "red")
-        off = types.SimpleNamespace(**{**vars(SETTINGS), "CUSTOMER_RED_SHARE_CAP": None})
-        self.assertEqual(op.capped_zone("green", {"analyzed": 51, "red_zone_share": 0.431}, off), "green")
+    def test_alert(self):
+        """22 из 51 — предупреждение; 5 из 51, мало оценённых, не зелёная зона, выключено — нет."""
+        alert = op.red_share_alert("green", {"analyzed": 51, "red_zone": 22, "red_zone_share": 0.431}, SETTINGS)
+        self.assertEqual((alert["code"], alert["red_zone"], alert["analyzed"]), ("red_share", 22, 51))
+        self.assertIsNone(op.red_share_alert("green", {"analyzed": 51, "red_zone_share": 0.098}, SETTINGS))
+        self.assertIsNone(op.red_share_alert("green", {"analyzed": 3, "red_zone_share": 0.67}, SETTINGS))
+        self.assertIsNone(op.red_share_alert("yellow", {"analyzed": 51, "red_zone_share": 0.431}, SETTINGS))
+        off = types.SimpleNamespace(**{**vars(SETTINGS), "CUSTOMER_RED_SHARE_ALERT": None})
+        self.assertIsNone(op.red_share_alert("green", {"analyzed": 51, "red_zone_share": 0.431}, off))
 
 
 class TopShareTest(unittest.TestCase):
@@ -45,7 +46,7 @@ class FactsTest(unittest.TestCase):
              "single_application_share": 0.076, "avg_discount_pct": None, "demping": 0, "modified": 65,
              "terminated": 28, "penalties": 144, "with_supplier": 158, "analyzed": 51, "avg_score": 66.8,
              "red_zone": 22, "red_zone_share": 0.431}
-        return {"metrics": m, "risks": [], "score": 10.6, "zone": "yellow", "zone_reason": "понижена",
+        return {"metrics": m, "risks": [], "score": 10.6, "zone": "green", "alerts": [{"code": "red_share"}],
                 "top_suppliers": [{"inn": "7325140324", "name": "ООО «КОННЕКТ»", "contracts": 51, "share": 0.323,
                                    "share_sum": 0.728},
                                   {"inn": "6671297304", "name": "ООО «ЕВЕРГРИН»", "contracts": 7, "share": 0.044,
@@ -60,7 +61,8 @@ class FactsTest(unittest.TestCase):
         self.assertNotIn("начисленными неустойками", text)
         self.assertIn("51 из 171", text)
         self.assertIn("73 % суммы контрактов", text)
-        self.assertIn("зона понижена до жёлтой", text)
+        self.assertIn("Несмотря на высокий сводный показатель, в красной зоне 22 из 51", text)
+        self.assertIn("зелёная зона", text)
 
 
 if __name__ == "__main__":

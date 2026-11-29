@@ -318,10 +318,10 @@ def customer_section(contracts: Sequence[Dict[str, Any]], black: Sequence[Dict[s
         if model["quality_index"] is not None:
             sec["quality_index"] = model["quality_index"]
             sec["score"] = model["score"]
-            sec["zone"] = capped_zone(model["zone"], sec["metrics"], settings)
-            if sec["zone"] != model["zone"]:
-                sec["zone_reason"] = (f"зона {model['zone']} по сводному показателю понижена: в красной зоне "
-                                      f"{sec['metrics']['red_zone']} из {sec['metrics']['analyzed']} оценённых закупок")
+            sec["zone"] = model["zone"]   # зона — строго по баллу (сводному показателю)
+            alert = red_share_alert(model["zone"], sec["metrics"], settings)
+            if alert:
+                sec["alerts"] = [alert]
             sec["delta"] = round(model["score"] - previous_score, 1) if previous_score is not None else None
             # признаки по совокупности закупок в балл модели качества не входят (CUSTOMER_BEHAVIOUR_WEIGHT): их вклад
             # — в поведенческий балл, а score_contribution у рисков показывал вклад в балл, которого нет (29.11.2026)
@@ -438,20 +438,26 @@ def _has_contract(c: Dict[str, Any]) -> bool:
     return bool(c.get("contract_number")) or cp.num(c.get("contract_price")) is not None
 
 
-def capped_zone(zone: Optional[str], metrics: Dict[str, Any], settings: Any) -> Optional[str]:
-    """Зона заказчика с учётом доли его закупок в красной зоне.
+def red_share_alert(zone: Optional[str], metrics: Dict[str, Any], settings: Any) -> Optional[Dict[str, Any]]:
+    """Предупреждение: зона по сводному показателю зелёная, а большая доля оценённых закупок — в красной зоне.
 
-    Сводный показатель весит этапы (заключение 0,2, исполнение 0,5, приёмка 0,3), а риски документации почти все
-    приходятся на заключение: у ФГБУ «Роспатриотцентр» (29.11.2026) — зелёная зона при 22 из 51 оценённой закупки в
-    красной зоне. Если таких закупок не меньше ``CUSTOMER_RED_SHARE_CAP`` (и оценённых — не меньше
-    ``ORG_MIN_CONTRACTS``), зона не выше жёлтой.
+    Зона не меняется — она строго следует баллу. Сводный показатель весит этапы (заключение 0,2, исполнение 0,5,
+    приёмка 0,3), а риски документации почти все приходятся на заключение: у ФГБУ «Роспатриотцентр» (29.11.2026) —
+    зелёная зона при 22 из 51 оценённой закупки в красной. Если таких закупок не меньше ``CUSTOMER_RED_SHARE_ALERT``
+    (и оценённых — не меньше ``ORG_MIN_CONTRACTS``), секция получает предупреждение (``alerts``), а резюме —
+    факт о противоречии, чтобы не писать «высокое качество, низкий риск».
+
+    Returns:
+        Optional[Dict[str, Any]]: ``code = red_share``, ``red_zone``, ``analyzed``, ``share``, ``text`` или ``None``.
     """
-    cap = getattr(settings, "CUSTOMER_RED_SHARE_CAP", None)
+    cap = getattr(settings, "CUSTOMER_RED_SHARE_ALERT", None)
     analyzed = metrics.get("analyzed") or 0
     share = metrics.get("red_zone_share")
     if zone == "green" and cap and share is not None and analyzed >= settings.ORG_MIN_CONTRACTS and share >= cap:
-        return "yellow"
-    return zone
+        return {"code": "red_share", "red_zone": metrics.get("red_zone"), "analyzed": analyzed, "share": share,
+                "text": f"При зелёной зоне по сводному показателю в красной зоне {metrics.get('red_zone')} из "
+                        f"{analyzed} оценённых закупок ({round(100 * share)} %)"}
+    return None
 
 
 def quality_zone(q: Optional[float], zones: Sequence[float]) -> Optional[str]:
@@ -666,10 +672,11 @@ def resume_facts(role: str, section: Dict[str, Any], settings: Any) -> List[str]
                      + "; ".join(parts) + ".")
         if section.get("behaviour_score"):
             facts.append(f"Поведенческие признаки по совокупности закупок оценены отдельно: {_num(section['behaviour_score'])}.")
-        if section.get("zone_reason"):
+        if any(a.get("code") == "red_share" for a in section.get("alerts") or []):
             # противоречие называется прямо, чтобы модель не сгладила его в «высокое качество, низкий риск»
-            facts.append(f"Сводный показатель высокий, но в красной зоне {m['red_zone']} из {m['analyzed']} оценённых "
-                         "закупок (риски документации на этапе заключения) — зона понижена до жёлтой.")
+            facts.append(f"Несмотря на высокий сводный показатель, в красной зоне {m['red_zone']} из {m['analyzed']} "
+                         "оценённых закупок: риски выявлены в основном в документации (этап заключения), а он весит в "
+                         "сводном показателе меньше исполнения и приёмки.")
     if section.get("zone"):
         facts.append(f"Балл риска {_num(section['score'])} ({zones.get(section['zone'], section['zone'])}).")
     else:
