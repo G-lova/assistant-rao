@@ -314,7 +314,10 @@ RM_HISTORY_REFRESH_LOOKBACK_HOURS = 26
 # больше RM_RULES_CHECK_LIMIT за запуск), расходящиеся пересобираются по RM_RULES_RECALC_PORTION. На проде портал
 # пересчитывает правила всех закупок каждую ночь — время расчёта для этого не годится. Пока ежедневный прогон не
 # доделан — запуск пропускается
-RM_RULES_RECALC_ENABLED = True
+# По расписанию выключено (30.11.2026): ежедневный анализ запускается после пересчёта правил порталом. Разовое
+# выравнивание — POST /risk-monitoring/rules/recalc (порциями, не дольше RM_RULES_RECALC_MANUAL_SEC за вызов)
+RM_RULES_RECALC_ENABLED = False
+RM_RULES_RECALC_MANUAL_SEC = 3000
 RM_RULES_RECALC_EVERY_MIN = 30
 RM_RULES_RECALC_PORTION = 100
 RM_RULES_CHECK_LIMIT = 5000

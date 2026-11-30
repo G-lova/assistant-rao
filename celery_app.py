@@ -269,7 +269,7 @@ celery_app.conf.result_expires = 7 * 24 * 3600
 # это ~5000 записей за 7 дней хранения, rm_daily_resume_task — каждые 30 мин. Итог задачи остаётся в журнале
 # воркера и в событиях Flower (-E).
 NO_RESULT_TASKS = ("rm_decisions_task", "rm_decay_task", "rm_daily_resume_task", "purge_expired_texts_task",
-                   "org_aliases_task", "rm_rules_recalc_task")
+                   "org_aliases_task")
 celery_app.conf.task_annotations = {name: {"ignore_result": True} for name in NO_RESULT_TASKS}
 
 

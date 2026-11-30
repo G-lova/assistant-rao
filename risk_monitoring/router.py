@@ -19,6 +19,7 @@
 * ``POST /risk-monitoring/contracts/history`` — история оценки закупок на даты их событий (только код, ряд срезов);
   ``POST /risk-monitoring/contracts/history/all`` — то же по всем проанализированным закупкам (фоном, страницами),
   ``GET /risk-monitoring/contracts/history/all`` — ход прохода;
+* ``POST /risk-monitoring/rules/recalc`` — разовая пересборка закупок, чьи правила портала расходятся с результатом;
 * статус задачи — существующий ``GET /task/{task_id}``.
 
 Окружение внешней системы — заголовок ``X-API-Database`` (как в остальных эндпоинтах).
@@ -854,3 +855,38 @@ async def contracts_history_all_state(x_api_database: str = Header(default="dev"
     if not state:
         raise HTTPException(status_code=404, detail="Полный проход истории не запускался")
     return state
+
+
+class RulesRecalcRequest(BaseModel):
+    """Разовая пересборка закупок после пересчёта правил портала.
+
+    Attributes:
+        portion: Закупок к пересборке за шаг (по умолчанию ``RM_RULES_RECALC_PORTION``).
+    """
+
+    portion: Optional[int] = Field(default=None, ge=1, le=500)
+
+
+@router.post("/rules/recalc", status_code=status.HTTP_202_ACCEPTED)
+async def rules_recalc(req: RulesRecalcRequest, x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Ставит в очередь разовую пересборку закупок, у которых сработавшие правила портала
+    (``risk_monitoring_evaluation_results``) расходятся с учтёнными в их результате.
+
+    Для выравнивания после пересчёта правил вне порядка «загрузка → правила → ежедневный анализ»: закупки,
+    собранные до пересчёта, смена формул на портале. Совпадающие закупки только помечаются, без модели; расходящиеся
+    пересобираются порциями, пока они есть, но не дольше ``RM_RULES_RECALC_MANUAL_SEC`` за вызов — остаток берёт
+    повторный вызов. Ждёт ежедневный прогон (иначе ``skipped``).
+
+    Args:
+        req: Порция.
+        x_api_database: Окружение внешней системы.
+
+    Returns:
+        dict: ``task_id`` (итог — ``GET /task/{task_id}``: ``checked``, ``consistent``, ``stale``, ``processed``,
+        ``left``).
+    """
+    from risk_monitoring.tasks import rm_rules_recalc_task
+
+    task = rm_rules_recalc_task.apply_async(args=[x_api_database], kwargs={"portion": req.portion, "manual": True},
+                                            queue="risk_monitoring")
+    return {"task_id": task.id, "status": "queued"}

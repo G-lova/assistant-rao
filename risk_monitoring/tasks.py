@@ -839,7 +839,8 @@ RULES_SYNC_KIND = "rules_sync"   # ai_rm_results: время расчёта пр
 
 
 @celery_app.task(bind=True, name="rm_rules_recalc_task", soft_time_limit=3300, time_limit=3600)
-def rm_rules_recalc_task(self, environment: str = None, push: bool = None, portion: int = None) -> Dict[str, Any]:
+def rm_rules_recalc_task(self, environment: str = None, push: bool = None, portion: int = None,
+                         manual: bool = False) -> Dict[str, Any]:
     """Пересборка закупок, у которых сработавшие правила портала не совпадают с учтёнными в их результате (30.11.2026).
 
     Значения правил (``risk_monitoring_evaluation_results``) считает портал: на проде — каждую ночь у всех закупок, на
@@ -854,10 +855,17 @@ def rm_rules_recalc_task(self, environment: str = None, push: bool = None, porti
 
     Пока ежедневный прогон не доделан — запуск пропускается.
 
+    С 30.11.2026 по расписанию выключена (``RM_RULES_RECALC_ENABLED = False``): ежедневный анализ запускается после
+    пересчёта правил порталом, и закупки дня собираются по свежим значениям. Ручной запуск (``manual``,
+    ``POST /risk-monitoring/rules/recalc``) — для разового выравнивания: закупки, собранные до пересчёта правил
+    (19.11 на стейдже — 1488), смена формул правил на портале. Ручной запуск идёт порциями, пока есть расходящиеся
+    закупки, но не дольше ``RM_RULES_RECALC_MANUAL_SEC``.
+
     Args:
         environment: Окружение (по умолчанию ``DAILY_ENVIRONMENT``).
         push: Записывать во внешнюю БД (по умолчанию ``DAILY_PUSH``).
         portion: Закупок к пересборке за запуск (по умолчанию ``RM_RULES_RECALC_PORTION``).
+        manual: Ручной запуск — без выключателя, до исчерпания или предела времени.
 
     Returns:
         Dict[str, Any]: ``checked`` (сверено), ``consistent`` (совпали), ``stale`` (расходятся), ``processed``,
@@ -865,7 +873,7 @@ def rm_rules_recalc_task(self, environment: str = None, push: bool = None, porti
     """
     from configs import settings
 
-    if not getattr(settings, "RM_RULES_RECALC_ENABLED", False):
+    if not manual and not getattr(settings, "RM_RULES_RECALC_ENABLED", False):
         return {"skipped": "RM_RULES_RECALC_ENABLED = False"}
     environment = environment or settings.DAILY_ENVIRONMENT
     push = settings.DAILY_PUSH if push is None else push
@@ -873,8 +881,23 @@ def rm_rules_recalc_task(self, environment: str = None, push: bool = None, porti
     busy = asyncio.run(_daily_busy(environment))
     if busy:
         return {"skipped": f"ежедневный прогон за {busy} не доделан"}
-    out = asyncio.run(_pulsed(_rules_recalc(environment, push, portion), self.name, self.request.id))
-    logger.info(f"Пересборка закупок после пересчёта правил ({environment}): {out}")
+
+    async def run() -> Dict[str, Any]:
+        """Один запуск; ручной — порциями, пока есть что сверять и пересобирать, в пределах времени."""
+        import time
+
+        budget = float(getattr(settings, "RM_RULES_RECALC_MANUAL_SEC", 3000)) if manual else 0.0
+        started, total = time.monotonic(), {}
+        while True:
+            out = await _rules_recalc(environment, push, portion)
+            for k, v in out.items():
+                total[k] = (total.get(k, 0) + v) if isinstance(v, int) and k != "left" else v
+            if not manual or out.get("skipped") or (not out.get("processed") and not out.get("left")) \
+                    or time.monotonic() - started > budget:
+                return total
+
+    out = asyncio.run(_pulsed(run(), self.name, self.request.id))
+    logger.info(f"Пересборка закупок после пересчёта правил ({environment}{', вручную' if manual else ''}): {out}")
     return out
 
 
