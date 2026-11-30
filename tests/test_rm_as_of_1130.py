@@ -309,17 +309,20 @@ class RulesByStageTest(unittest.TestCase):
 
 
 class RulesChangedTest(unittest.TestCase):
-    """Отбор закупок после пересчёта правил портала."""
+    """Отбор закупок после пересчёта правил портала: по отпечатку значений и сверке с рисками правил."""
 
-    def test_rules_changed(self):
-        """Нет отметки или другое время — к пересборке; старые расчёты первыми; порция."""
+    def test_unmarked_and_consistency(self):
+        """Отпечаток совпал — пропуск; сверка: сработавшие показатели против rule:<показатель> в результате."""
         from tests.stubs import stubbed_import
 
         with stubbed_import("risk_monitoring.tasks") as t:
-            rows = [{"card_id": 1, "calculated_at": "2026-11-19 14:31:59"},
-                    {"card_id": 2, "calculated_at": "2026-11-19 14:30:55"},
-                    {"card_id": 3, "calculated_at": "2026-11-20 09:00:00"}]
-            marks = {1: {"ai_analysis": {"calculated_at": "2026-11-19 14:31:59"}},
-                     3: {"ai_analysis": {"calculated_at": "2026-11-19 10:00:00"}}}
-            self.assertEqual(t.rules_changed(rows, marks, 10), ([2, 3], 2))
-            self.assertEqual(t.rules_changed(rows, {}, 2), ([2, 1], 3))
+            rows = [{"card_id": 1, "digest": "a"}, {"card_id": 2, "digest": "b"}, {"card_id": 3, "digest": "c"}]
+            marks = {1: {"ai_analysis": {"digest": "a"}}, 3: {"ai_analysis": {"digest": "old"}}}
+            self.assertEqual(t.rules_unmarked(rows, marks), [2, 3])
+            values = json.dumps({"pz_p6": 1, "pz_p5": 0, "ic_p1": 1})
+            self.assertEqual(t.rules_fired(values), {"pz_p6", "ic_p1"})
+            # 2959: pz_p6 сработал после анализа — в результате его нет
+            self.assertNotEqual(t.rules_fired(values), t.rules_in_result('["rule:ic_p1", "file:10"]', None))
+            # ic_p1 снят аналитиком — тоже учтён
+            self.assertEqual(t.rules_fired(values),
+                             t.rules_in_result('["rule:pz_p6", "xml:5"]', '["rule:ic_p1"]'))

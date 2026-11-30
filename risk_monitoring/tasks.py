@@ -840,21 +840,28 @@ RULES_SYNC_KIND = "rules_sync"   # ai_rm_results: время расчёта пр
 
 @celery_app.task(bind=True, name="rm_rules_recalc_task", soft_time_limit=3300, time_limit=3600)
 def rm_rules_recalc_task(self, environment: str = None, push: bool = None, portion: int = None) -> Dict[str, Any]:
-    """Пересборка закупок, у которых портал пересчитал правила после их анализа (30.11.2026).
+    """Пересборка закупок, у которых сработавшие правила портала не совпадают с учтёнными в их результате (30.11.2026).
 
-    Значения правил (``risk_monitoring_evaluation_results``) портал пересчитывает сам, а сервис узнавал об этом, только
-    когда по закупке приходил новый XML: 19.11 массовый пересчёт оставил 1488 закупок стейджа со старым баллом.
-    Задача сравнивает ``calculated_at`` правил с отметкой сервиса (``ai_rm_results``, ``kind = rules_sync``) и
-    пересобирает закупки порциями; если значения на деле не изменились, хэш входа даёт «без изменений» без модели.
-    Пока ежедневный прогон не доделан — пропускает запуск (следующий — по расписанию).
+    Значения правил (``risk_monitoring_evaluation_results``) считает портал: на проде — каждую ночь у всех закупок, на
+    стейдже — вручную (19.11 массовый пересчёт оставил 1488 закупок со старым баллом). Время расчёта меняется и без
+    изменения значений, поэтому задача идёт по отпечатку значений (MD5) и отметке сервиса (``ai_rm_results``,
+    ``kind = rules_sync``):
+
+    1. отпечаток совпал с отметкой — пропуск;
+    2. не совпал или отметки нет — сверка: сработавшие показатели против рисков правил в результате закупки
+       (``rule:<показатель>`` в доказательствах, в т. ч. снятых аналитиком). Совпали — только новая отметка, без
+       пересборки; не совпали — закупка пересобирается (не больше ``portion`` за запуск, остальные — в следующих).
+
+    Пока ежедневный прогон не доделан — запуск пропускается.
 
     Args:
         environment: Окружение (по умолчанию ``DAILY_ENVIRONMENT``).
         push: Записывать во внешнюю БД (по умолчанию ``DAILY_PUSH``).
-        portion: Закупок за запуск (по умолчанию ``RM_RULES_RECALC_PORTION``).
+        portion: Закупок к пересборке за запуск (по умолчанию ``RM_RULES_RECALC_PORTION``).
 
     Returns:
-        Dict[str, Any]: ``pending`` (ждут пересборки до запуска), ``processed``, ``done``, ``unchanged``, ``errors``.
+        Dict[str, Any]: ``checked`` (сверено), ``consistent`` (совпали), ``stale`` (расходятся), ``processed``,
+        ``done``, ``unchanged``, ``errors``, ``left`` (ждут сверки в следующих запусках).
     """
     from configs import settings
 
@@ -871,53 +878,118 @@ def rm_rules_recalc_task(self, environment: str = None, push: bool = None, porti
     return out
 
 
-def rules_changed(rows: List[Dict[str, Any]], marks: Dict[int, Dict[str, Any]], portion: int) -> tuple:
-    """Закупки, у которых время расчёта правил не совпадает с отметкой сервиса: старые расчёты первыми.
+def rules_unmarked(rows: List[Dict[str, Any]], marks: Dict[int, Dict[str, Any]]) -> List[int]:
+    """Закупки, у которых отпечаток значений правил не совпадает с отметкой сервиса (или её нет), по id.
 
     Args:
-        rows: ``card_id``, ``calculated_at`` (``rules_calculated.sql``).
-        marks: Отметки сервиса ``id → {ai_analysis: {calculated_at}}``.
-        portion: Сколько взять.
+        rows: ``card_id``, ``digest`` (``rules_digest.sql``).
+        marks: Отметки ``id → {ai_analysis: {digest}}``.
 
     Returns:
-        tuple: id закупок порции и сколько всего ждут пересборки.
+        List[int]: id закупок к сверке.
     """
-    pending = [r for r in rows if r.get("card_id") is not None and str(r.get("calculated_at") or "")[:19]
-               != str(((marks.get(int(r["card_id"])) or {}).get("ai_analysis") or {}).get("calculated_at") or "")[:19]]
-    pending.sort(key=lambda r: (str(r.get("calculated_at") or ""), int(r["card_id"])))
-    return [int(r["card_id"]) for r in pending[:portion]], len(pending)
+    out = []
+    for r in rows:
+        if r.get("card_id") is None:
+            continue
+        mark = ((marks.get(int(r["card_id"])) or {}).get("ai_analysis") or {}).get("digest")
+        if str(r.get("digest") or "") != str(mark or ""):
+            out.append(int(r["card_id"]))
+    return sorted(set(out))
+
+
+def rules_fired(values: Any) -> set:
+    """Сработавшие показатели, которые дают риск каталога (как :func:`contract_package.rule_values_risks`)."""
+    import json as _json
+
+    from risk_monitoring import contract_package as cp
+
+    if isinstance(values, str):
+        try:
+            values = _json.loads(values)
+        except ValueError:
+            return set()
+    out = set()
+    for key, v in (values or {}).items():
+        x = 1.0 if v is True else cp.num(v)
+        if key in cp.INDICATOR_TO_CODE and x and x > 0:
+            out.add(key)
+    return out
+
+
+def rules_in_result(*srcs: Any) -> set:
+    """Показатели правил, учтённые в результате закупки: источники доказательств ``rule:<показатель>``."""
+    import json as _json
+
+    out = set()
+    for s in srcs:
+        if isinstance(s, str):
+            try:
+                s = _json.loads(s)
+            except ValueError:
+                continue
+        stack = list(s or []) if isinstance(s, list) else []
+        while stack:   # JSON_EXTRACT с [*] даёт плоский список; на всякий случай — и вложенные
+            x = stack.pop()
+            if isinstance(x, list):
+                stack.extend(x)
+            elif isinstance(x, str) and x.startswith("rule:"):
+                out.add(x[5:])
+    return out
 
 
 async def _rules_recalc(environment: str, push: bool, portion: int) -> Dict[str, Any]:
     """Тело :func:`rm_rules_recalc_task` (одна задача за раз — блокировка в Postgres)."""
+    from configs import settings
     from configs.ai_repo import AIRepo
     from configs.http_client_manager import HTTPClientManager
     from risk_monitoring.contract_analyzer import ContractAnalyzer
 
     env = environment.lower()
+    check_limit = int(getattr(settings, "RM_RULES_CHECK_LIMIT", 5000))
     async with HTTPClientManager(timeout=180.0) as mgr, AIRepo() as repo:
         async with repo.advisory_lock(f"rm_rules_recalc:{env}") as got:
             if not got:
                 return {"skipped": "идёт другой запуск"}
             ca = ContractAnalyzer(mgr, environment, repo, push_results=push, use_llm=True, analyze_documents=False)
-            rows = await ca._query("rules_calculated.sql")
-            when = {int(r["card_id"]): str(r.get("calculated_at") or "")[:19] for r in rows if r.get("card_id") is not None}
-            marks = await repo.get_rm_results(env, RULES_SYNC_KIND, list(when))
-            ids, pending = rules_changed(rows, marks, portion)
-            if not ids:
-                return {"pending": 0, "processed": 0}
-            res = await ca.analyze_ids(ids)
+            rows = await ca._query("rules_digest.sql")
+            ids = [int(r["card_id"]) for r in rows if r.get("card_id") is not None]
+            marks = await repo.get_rm_results(env, RULES_SYNC_KIND, ids)
+            todo = rules_unmarked(rows, marks)
+            check, left = todo[:check_limit], len(todo) - min(len(todo), check_limit)
+            consistent, stale, digests = [], [], {}
+            for i in range(0, len(check), 500):
+                for r in await ca._query("rules_check.sql", ids=check[i:i + 500]):
+                    cid = int(r["card_id"])
+                    digests[cid] = r.get("digest")
+                    if rules_fired(r.get("rule_values")) == rules_in_result(r.get("srcs"), r.get("rejected_srcs")):
+                        consistent.append(cid)
+                    else:
+                        stale.append(cid)
+
+            def mark(cid: int, result: str) -> tuple:
+                """Отметка: отпечаток значений, с которыми закупка сверена или собрана."""
+                return (cid, {"digest": digests.get(cid), "result": result, "pipeline": {"status": "completed"}},
+                        False, None)
+
+            await repo.save_rm_results(env, RULES_SYNC_KIND, [mark(c, "consistent") for c in consistent])
+            out = {"checked": len(check), "consistent": len(consistent), "stale": len(stale), "left": left,
+                   "processed": 0}
+            batch = stale[:portion]
+            if not batch:
+                return out
+            res = await ca.analyze_ids(batch)
             by_status: Dict[str, int] = {}
-            done = []
+            marked = []
             for r in res:
-                by_status[r.get("status") or "?"] = by_status.get(r.get("status") or "?", 0) + 1
-                if r.get("status") in ("done", "unchanged", "not_found"):
-                    # отметка — время расчёта, с которым закупка собрана; ошибка — повтор в следующий запуск
-                    done.append((int(r["card_id"]), {"calculated_at": when.get(int(r["card_id"])), "result": r["status"],
-                                                     "pipeline": {"status": "completed"}}, False, None))
-            await repo.save_rm_results(env, RULES_SYNC_KIND, done)
-            return {"pending": pending, "processed": len(ids), "done": by_status.get("done", 0),
-                    "unchanged": by_status.get("unchanged", 0), "errors": by_status.get("error", 0)}
+                st = r.get("status") or "?"
+                by_status[st] = by_status.get(st, 0) + 1
+                if st in ("done", "unchanged", "not_found"):
+                    marked.append(mark(int(r["card_id"]), st))   # ошибка — повтор в следующий запуск
+            await repo.save_rm_results(env, RULES_SYNC_KIND, marked)
+            out.update(processed=len(batch), done=by_status.get("done", 0), unchanged=by_status.get("unchanged", 0),
+                       errors=by_status.get("error", 0))
+            return out
 
 
 @celery_app.task(bind=True, name="rm_decisions_task", soft_time_limit=600, time_limit=660)
