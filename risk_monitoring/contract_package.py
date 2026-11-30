@@ -28,7 +28,10 @@ from risk_monitoring import passport, risk_catalog
 
 SCHEMA_VERSION = "rm-contract-1"
 # формат рисков закупки (находки, 12.11.2026): входит в input_hash — при смене закупки пересчитываются один раз
-RESULT_FORMAT = "findings-3"   # 13.11.2026: цитата на каждую находку (до 100), одна цитата — одна находка
+# 13.11.2026 findings-3: цитата на каждую находку (до 100), одна цитата — одна находка;
+# 30.11.2026 findings-4: сверка с ЕИС без «цен» прежнего разбора XML по тегам price / amount (ложный DOC-009) —
+# закупка с такими файлами пересобирается при следующем анализе без force
+RESULT_FORMAT = "findings-4"
 
 # Показатель внешней системы → код каталога (FIN-003 ↔ pz_p5 …)
 INDICATOR_TO_CODE: Dict[str, str] = {
@@ -87,6 +90,9 @@ def competitive(method_code: Any, method: Any) -> Optional[bool]:
 
 NMCK_CTX_RE = re.compile(r"нмц|начальн\w*\s*\(?\s*максимальн", re.I)
 PRICE_CTX_RE = re.compile(r"цен\w*\s+(контракт|договор)|стоимост\w*\s+(контракт|договор)|сумм\w*\s+(контракт|договор)", re.I)
+# Суммы, которые разбор XML кодом до 30.11.2026 записал как «Цена контракта» по общим тегам price / amount (позиция,
+# этап, обеспечение) — в сверке с ЕИС не участвуют (ложный DOC-009 у 0373100111326000004; файлы не переанализируются)
+LEGACY_XML_PRICE_CTX_RE = re.compile(r"\(XML: (price|amount)\)")
 
 # Уровни детерминированных рисков закупки. Правила внешней системы — флаги 0/1 по одному полю ЕИС (например,
 # pz_n1 срабатывает на любую закупку лекарств), поэтому их уровень умеренный: балл поднимают сочетания признаков
@@ -788,6 +794,19 @@ def _amounts(finances: Any, ctx_re: "re.Pattern", exclude_re: Optional["re.Patte
     return out
 
 
+def _amounts_ctx(finances: Any, ctx_re: "re.Pattern", exclude_re: Optional["re.Pattern"] = None) -> List[tuple]:
+    """Как :func:`_amounts`, но пары ``(сумма, контекст)``."""
+    out = []
+    for f in as_json(finances) or []:
+        if not isinstance(f, dict):
+            continue
+        ctx = str(f.get("context") or "")
+        v = num(f.get("value") if not isinstance(f.get("value"), dict) else f["value"].get("value"))
+        if v and v > 0 and ctx_re.search(ctx) and not (exclude_re and exclude_re.search(ctx)):
+            out.append((v, ctx))
+    return out
+
+
 def consistency(p: Dict[str, Any], files: Sequence[Dict[str, Any]], tolerance: float = 0.01) -> List[Dict[str, Any]]:
     """Сверка сумм документов с ЕИС: цена контракта (контракт / проект) и НМЦК (обоснование НМЦК).
 
@@ -809,6 +828,8 @@ def consistency(p: Dict[str, Any], files: Sequence[Dict[str, Any]], tolerance: f
             if field == "contract_price" and f.get("detected_type") == "docProjContractFiles" and p.get("stage") == "notice":
                 continue
             vals = _amounts(f.get("finances"), ctx_re, excl)
+            if field == "contract_price":
+                vals = [v for v, c in _amounts_ctx(f.get("finances"), ctx_re, excl) if not LEGACY_XML_PRICE_CTX_RE.search(c)]
             if not vals or any(abs(v - eis) <= tolerance * eis for v in vals):
                 continue
             out.append({"field": field, "label": label, "eis": eis,

@@ -43,8 +43,10 @@ class ParseXmlTest(unittest.TestCase):
         """Номер, реестровый номер, цена (не цена позиции), даты, срок, предмет, стороны с КПП."""
         raw = ce.parse_xml(EIS_XML)
         self.assertEqual(raw["contract_number"]["value"], "0373100029526000099")
-        prices = [f for f in raw["finances"] if f["kind"] == "contract_price"]
-        self.assertEqual([p["value"] for p in prices], [1250000.5])
+        # общий тег price (у позиций, этапов) — не цена контракта (30.11.2026: ложный DOC-009)
+        self.assertFalse([f for f in raw["finances"] if f["kind"] == "contract_price"])
+        raw2 = ce.parse_xml(EIS_XML.replace("price: 1250000.50", "contractPrice: 1250000.50") + "amount: 375000\n")
+        self.assertEqual([f["value"] for f in raw2["finances"] if f["kind"] == "contract_price"], [1250000.5])
         self.assertEqual({d["kind"]: d["value"] for d in raw["dates"]},
                          {"signing": "2026-11-10", "contract_start": "2026-11-10", "contract_end": "2026-12-31"})
         self.assertEqual(raw["planned_timeline"]["end_date"], "2026-12-31")
@@ -181,3 +183,19 @@ class ExtractTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LegacyXmlPriceTest(unittest.TestCase):
+    """Сверка с ЕИС не берёт «цены контракта», записанные прежним разбором XML по тегам price / amount."""
+
+    def test_consistency(self):
+        """Старые контексты «(XML: price)» / «(XML: amount)» — без DOC-009; однозначный тег — со сверкой."""
+        from risk_monitoring import contract_package as cp
+
+        p = {"contract_price": 74969666.67, "stage": "execution"}
+        legacy = {"id": 1, "file_name": "Электронный контракт.xml", "detected_type": "docContractDoWorkFiles",
+                  "finances": [{"value": 2500000.0, "context": "Цена контракта (XML: price)"},
+                               {"value": 22490900.0, "context": "Цена контракта (XML: amount)"}]}
+        self.assertEqual(cp.consistency(p, [legacy]), [])
+        new = dict(legacy, finances=[{"value": 2500000.0, "context": "Цена контракта (XML: contractprice)"}])
+        self.assertEqual(len(cp.consistency(p, [new])), 1)

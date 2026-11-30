@@ -23,7 +23,10 @@ from evaluate_documents import rule_extractors as rx
 # сравниваются в нижнем регистре
 REG_TAGS = ("regnum", "regnumber", "reg_number", "contractregnum")
 NUMBER_TAGS = ("number", "contractnumber", "contract_number", "docnumber")
-PRICE_TAGS = ("price", "pricerur", "contractprice", "contract_price", "amount")
+# Цена контракта — только по однозначным тегам. Общие «price» / «amount» в XML контракта встречаются у позиций,
+# этапов, обеспечения, штрафов: «Электронный контракт.xml» закупки 0373100111326000004 (30.11.2026) дал «цену»
+# 2 500 000 (первый тег price) и 22 490 900 (amount — обеспечение исполнения) при цене 74 969 666,67 → ложный DOC-009
+PRICE_TAGS = ("contractprice", "contract_price", "pricerur", "totalprice", "contractsum")
 NMCK_TAGS = ("maxprice", "max_price", "nmck", "initialsum", "startprice")
 DATE_TAGS = {"signdate": "signing", "contractdate": "signing", "conclusiondate": "signing",
              "startdate": "contract_start", "enddate": "contract_end", "executiondate": "contract_end",
@@ -68,7 +71,8 @@ def parse_xml(text: str) -> Optional[Dict[str, Any]]:
     Берётся первое вхождение каждого реквизита: в XML ЕИС и площадок шапка документа (номер, цена, даты, стороны)
     идёт раньше вложенных разделов (этапы, позиции, приложения), где те же теги повторяются в другом смысле. Номер
     по общему тегу ``number`` и цена по ``price`` — только если в документе есть реестровый номер (XML ЕИС), иначе
-    ``number`` бывает номером чего угодно. Сверх этого — разбор тегов площадок :func:`rule_extractors.parse_flat_xml`.
+    ``number`` бывает номером чего угодно. Цена контракта — только по однозначным тегам (:data:`PRICE_TAGS`), не по
+    общим ``price`` / ``amount``. Сверх этого — разбор тегов площадок :func:`rule_extractors.parse_flat_xml`.
 
     Args:
         text: Текст XML в виде строк «тег: значение».
@@ -90,7 +94,7 @@ def parse_xml(text: str) -> Optional[Dict[str, Any]]:
         elif tag in NUMBER_TAGS and "contract_number" not in raw and (eis or tag != "number") \
                 and rx.plausible_contract_number(value):
             raw["contract_number"] = {"evidence": _ev(line), "value": value}
-        elif tag in PRICE_TAGS and (eis or tag != "price") and not any(
+        elif tag in PRICE_TAGS and not any(
                 f.get("kind") == "contract_price" for f in raw["finances"]):
             amount = _amount(value)
             if amount:
@@ -117,6 +121,9 @@ def parse_xml(text: str) -> Optional[Dict[str, Any]]:
                                    "start_date": (starts.get("contract_start") or {}).get("value"),
                                    "end_date": (starts.get("contract_end") or {}).get("value")}
     platform = rx.parse_flat_xml(text) or {}
+    # у разбора площадок «amount» — цена договора; в XML контракта ЕИС это обеспечение, штрафы, суммы этапов
+    platform["finances"] = [f for f in platform.get("finances") or []
+                            if not str((f.get("evidence") or {}).get("fragment") or "").lower().startswith("amount:")]
     if platform:
         rx.overlay(raw, platform)
     found = (raw.get("contract_number") or raw["finances"] or raw["dates"] or raw["organizations"]
