@@ -174,7 +174,8 @@ def _scores(snap: Dict[str, Any]) -> List[Optional[float]]:
     return [snap.get("score"), (snap.get("customer") or {}).get("score"), (snap.get("supplier") or {}).get("score")]
 
 
-def changed(prev: Optional[Dict[str, Any]], new: Dict[str, Any], min_delta: float = 1.0) -> bool:
+def changed(prev: Optional[Dict[str, Any]], new: Dict[str, Any], min_delta: float = 1.0,
+            ignore_date: bool = False) -> bool:
     """Нужен ли новый срез.
 
     Новый — если прошлого нет, изменились дата состояния, зона, стадия, коды рисков, Псвод, версия метода или любой
@@ -184,13 +185,18 @@ def changed(prev: Optional[Dict[str, Any]], new: Dict[str, Any], min_delta: floa
         prev: Последний записанный срез объекта.
         new: Новый срез.
         min_delta: Порог изменения балла, пунктов.
+        ignore_date: Не считать изменением другую дату состояния — для ряда «история на даты», где даты разные у
+            всех срезов, а между срезами значение считается неизменным (график ступенькой).
 
     Returns:
         bool: Записывать ли срез.
     """
     if not prev:
         return True
-    if _key(prev) != _key(new):
+    a, b = _key(prev), _key(new)
+    if ignore_date:
+        a, b = a[1:], b[1:]
+    if a != b:
         return True
     for a, b in zip(_scores(prev), _scores(new)):
         if (a is None) != (b is None):

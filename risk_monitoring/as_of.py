@@ -1,0 +1,159 @@
+"""Входные данные закупки на дату (этап 2 «анализа на дату», 30.11.2026).
+
+Оценка закупки на дату D строится только по тому, что было известно к концу дня D:
+
+* **XML ЕИС** — с датой события не позже D (``event.event_at``; если в документе даты нет — дата выгрузки);
+* **файлы** — приложенные к таким XML (``xml_source_id``). Файл без привязки к XML датировать нечем — он
+  учитывается всегда (число таких файлов — в ``approximations``). Замена новой редакцией (``superseded_by``)
+  действует, только если XML новой редакции уже был к дате D;
+* **карточка** (``dataset``) — внешняя система хранит только текущее состояние. Разделы, которых к дате D ещё не
+  было, убираются: контракт и поставщик — пока нет ни одного XML группы «контракт», протокол — пока нет протокола,
+  исполнение — пока нет XML исполнения. Раздел убирается, только если у закупки вообще есть XML этой группы: если
+  мониторинг начался позже заключения контракта, данных для датировки нет, и карточка остаётся как есть;
+* **внеплановые проверки** — с датой решения не позже D.
+
+Что остаётся текущим и честно помечается в срезе (``approximations``): значения правил внешней системы,
+сведения карточки внутри раздела (цена после доп. соглашений), решения аналитиков, перепроверка правил моделью
+(берётся из текущего результата), сравнение с похожими закупками.
+
+Чистые функции; сборку по датам выполняет :meth:`risk_monitoring.contract_analyzer.ContractAnalyzer.history`.
+"""
+import copy
+import json
+from datetime import date
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from risk_monitoring import doc_kind
+
+# разделы dataset по группам XML ЕИС, которые их порождают
+CONTRACT_KEYS = ("contract_details", "ispolnenie", "supplier", "procedure")
+CONTRACT_SUBKEYS = ("mod_reason_code", "penalty_fact")       # contract.* — изменения и пени
+PROTOCOL_KEYS = ("protocol",)
+EXECUTION_KEYS = ("procedure",)
+
+
+def _json(v: Any) -> Any:
+    """JSON-строка из выборки → объект."""
+    if isinstance(v, str):
+        try:
+            return json.loads(v)
+        except ValueError:
+            return None
+    return v
+
+
+def _day(v: Any) -> Optional[date]:
+    """Дата из ``date`` / ISO-строки (первые 10 знаков)."""
+    if isinstance(v, date):
+        return v
+    try:
+        return date.fromisoformat(str(v or "")[:10])
+    except ValueError:
+        return None
+
+
+def xml_date(x: Dict[str, Any]) -> Optional[date]:
+    """Дата XML: событие ЕИС, иначе дата выгрузки."""
+    ev = _json(x.get("event")) or {}
+    return _day(ev.get("event_at")) or _day(x.get("exact_date"))
+
+
+def xml_dates(xmls: Sequence[Dict[str, Any]], until: Optional[date] = None) -> List[date]:
+    """Даты событий закупки по возрастанию, без повторов (не позже ``until``)."""
+    out = {d for d in (xml_date(x) for x in xmls) if d and (until is None or d <= until)}
+    return sorted(out)
+
+
+def _group(x: Dict[str, Any]) -> str:
+    """Группа XML (``notice`` / ``protocol`` / ``contract`` / ``execution`` / ``other``)."""
+    return doc_kind.xml_group(x.get("xml_tag"))
+
+
+def dataset_on(dataset: Dict[str, Any], all_groups: set, groups_on: set) -> Tuple[Dict[str, Any], List[str]]:
+    """Карточка без разделов, которых к дате ещё не было.
+
+    Args:
+        dataset: Текущий ``dataset`` карточки.
+        all_groups: Группы всех XML закупки.
+        groups_on: Группы XML, известных к дате.
+
+    Returns:
+        Tuple[Dict[str, Any], List[str]]: Карточка на дату и список убранных разделов.
+    """
+    ds = copy.deepcopy(dataset or {})
+    removed: List[str] = []
+
+    def drop(keys: Sequence[str]) -> None:
+        """Убирает разделы карточки."""
+        for k in keys:
+            if ds.pop(k, None) is not None:
+                removed.append(k)
+
+    if "contract" in all_groups and "contract" not in groups_on:
+        drop(CONTRACT_KEYS)
+        sub = ds.get("contract") if isinstance(ds.get("contract"), dict) else {}
+        for k in CONTRACT_SUBKEYS:
+            if sub.pop(k, None) is not None:
+                removed.append(f"contract.{k}")
+    if "protocol" in all_groups and "protocol" not in groups_on:
+        drop(PROTOCOL_KEYS)
+    if "execution" in all_groups and "execution" not in groups_on:
+        drop(EXECUTION_KEYS)
+    return ds, removed
+
+
+def _superseded_on(f: Dict[str, Any], xml_ids_on: set) -> Any:
+    """``superseded_by`` файла на дату: замена действует, если XML новой редакции уже был."""
+    sup = f.get("superseded_by")
+    if not sup:
+        return sup
+    data = _json(sup)
+    xml_id = data.get("xml_id") if isinstance(data, dict) else None
+    if xml_id is None:
+        return sup                      # датировать замену нечем — как сейчас
+    try:
+        return sup if int(xml_id) in xml_ids_on else None
+    except (TypeError, ValueError):
+        return sup
+
+
+def inputs_on(item: Dict[str, Any], on: date, checks: Sequence[Dict[str, Any]] = ()) -> Dict[str, Any]:
+    """Входные данные закупки на конец дня ``on``.
+
+    Args:
+        item: ``card``, ``files``, ``xmls``, ``values`` (как в :meth:`ContractAnalyzer._group`).
+        on: Дата состояния.
+        checks: Внеплановые проверки (``control_checks.normalize``).
+
+    Returns:
+        Dict[str, Any]: ``card`` (с карточкой на дату), ``files``, ``xmls``, ``values``, ``checks``,
+        ``approximations`` (что осталось текущим).
+    """
+    xmls = list(item.get("xmls") or [])
+    kept = [x for x in xmls if (xml_date(x) or date.max) <= on]
+    kept_ids = {int(x["id"]) for x in kept if x.get("id") is not None}
+    all_groups = {_group(x) for x in xmls}
+    groups_on = {_group(x) for x in kept}
+    files: List[Dict[str, Any]] = []
+    undated = 0
+    for f in item.get("files") or []:
+        src = f.get("xml_source_id")
+        if src is None:
+            undated += 1
+        elif int(src) not in kept_ids:
+            continue
+        g = dict(f)
+        g["superseded_by"] = _superseded_on(f, kept_ids)
+        files.append(g)
+    card = dict(item.get("card") or {})
+    ds = _json(card.get("dataset")) or {}
+    ds_on, removed = dataset_on(ds, all_groups, groups_on)
+    card["dataset"] = ds_on
+    approx = ["rule_values_current", "analyst_decisions_current", "rule_checks_from_current", "benchmark_skipped"]
+    if undated:
+        approx.append(f"undated_files:{undated}")
+    if not removed and any(s in ds for s in ("contract_details", "protocol", "procedure")):
+        approx.append("dataset_current")
+    return {"card": card, "files": files, "xmls": kept, "values": item.get("values"),
+            "checks": [c for c in checks if (_day(c.get("date")) or date.max) <= on],
+            "removed": removed, "approximations": approx}

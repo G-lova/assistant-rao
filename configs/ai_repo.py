@@ -489,6 +489,52 @@ class AIRepo:
             logger.warning("Срезы оценки не пишутся: нет таблицы rm_snapshots (миграция 017 не применена)")
         return 0
 
+    async def replace_history_snapshots(self, env: str, kind: str, external_id: int,
+                                        series: Sequence[Dict[str, Any]], min_delta: float = 1.0) -> int:
+        """Заменяет ряд срезов «история на даты» объекта (``source = history``): удаляет прежний и пишет новый.
+
+        Ряд прореживается так же, как живые срезы: срез, не отличающийся от предыдущего в ряду
+        (:func:`risk_monitoring.snapshots.changed`), не пишется. Срезы анализа, пересчётов и начального заполнения
+        не трогаются. Сбой не выбрасывается: ряд — дополнительные данные.
+
+        Args:
+            env: Окружение.
+            kind: ``contract`` / ``organisation``.
+            external_id: id во внешней БД.
+            series: Срезы по возрастанию ``as_of``.
+            min_delta: Порог изменения балла.
+
+        Returns:
+            int: Записано срезов.
+        """
+        from datetime import date as _date
+
+        from risk_monitoring import snapshots
+
+        if AIRepo._snapshots_off:
+            return 0
+        kept: List[Dict[str, Any]] = []
+        for snap in series:
+            if snapshots.changed(kept[-1] if kept else None, snap, min_delta, ignore_date=True):
+                kept.append(snap)
+        args = [(env, kind, int(external_id), _date.fromisoformat(s["as_of"]), "history", s.get("score"), s.get("zone"),
+                 json.dumps(s, ensure_ascii=False, default=str)) for s in kept]
+        try:
+            async with self.pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute("DELETE FROM rm_snapshots WHERE env = $1 AND kind = $2 AND external_id = $3 "
+                                       "AND source = 'history'", env, kind, int(external_id))
+                    if args:
+                        await conn.executemany(
+                            "INSERT INTO rm_snapshots (env, kind, external_id, as_of, source, score, zone, data) "
+                            "VALUES ($1, $2, $3, $4::date, $5, $6::float8, $7, $8::jsonb)", args)
+            return len(args)
+        except Exception as e:  # noqa: BLE001
+            if _undefined_table(e) and not AIRepo._snapshots_create_tried and await self._create_snapshots_table():
+                return await self.replace_history_snapshots(env, kind, external_id, series, min_delta)
+            logger.warning(f"Ряд срезов {kind} {external_id} не записан: {type(e).__name__}: {e}")
+            return 0
+
     async def rm_snapshots(self, env: str, kind: str, external_id: int, since: Optional[str] = None,
                            until: Optional[str] = None) -> List[Dict[str, Any]]:
         """Срезы объекта по дате состояния (старые первыми); при нескольких срезах на одну дату — все по порядку записи.

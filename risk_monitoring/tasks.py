@@ -608,6 +608,61 @@ def rm_snapshots_seed_task(self, environment: str, kinds: List[str] = None) -> D
     return out
 
 
+HISTORY_PORTION = 50   # закупок за один набор запросов к внешней БД при расчёте истории
+
+
+@celery_app.task(bind=True, name="rm_contracts_history_task", soft_time_limit=10500, time_limit=10800)
+def rm_contracts_history_task(self, environment: str, card_ids: List[int] = None, organisation_ids: List[int] = None,
+                              period_months: int = None, until: str = None,
+                              include_series: bool = False) -> Dict[str, Any]:
+    """История оценки закупок на даты их событий (этап 2 «анализа на дату», :meth:`ContractAnalyzer.history`).
+
+    Только код, без модели; результат закупок во внешней БД и у нас не меняется — ряд срезов пишется в
+    ``rm_snapshots`` (``source = history``) и заменяет прежний ряд закупки.
+
+    Args:
+        environment: Окружение.
+        card_ids: id карточек закупок.
+        organisation_ids: Организации — их закупки за период аналитики (как заказчика и как поставщика).
+        period_months: Период для организаций, месяцев (по умолчанию ``ORG_PERIOD_MONTHS``).
+        until: Последняя дата ряда ``ГГГГ-ММ-ДД``.
+        include_series: Вернуть ряды в ответе.
+
+    Returns:
+        Dict[str, Any]: ``summary`` (закупок, со срезами, без событий, ошибок, срезов записано) и ``results``.
+    """
+
+    async def run() -> List[Dict[str, Any]]:
+        """Закупки организаций → порции по :data:`HISTORY_PORTION`."""
+        from configs.ai_repo import AIRepo
+        from configs.http_client_manager import HTTPClientManager
+        from risk_monitoring.contract_analyzer import ContractAnalyzer
+
+        async with HTTPClientManager(timeout=180.0) as mgr, AIRepo() as repo:
+            ids = [int(i) for i in card_ids or []]
+            if organisation_ids:
+                from risk_monitoring.org_analyzer import OrgAnalyzer
+
+                org = OrgAnalyzer(mgr, environment, repo, push_results=False, use_llm=False,
+                                  period_months=period_months)
+                ids += await org.contract_ids([int(i) for i in organisation_ids])
+            ids = list(dict.fromkeys(ids))
+            analyzer = ContractAnalyzer(mgr, environment, repo, push_results=False, use_llm=False,
+                                        analyze_documents=False)
+            out: List[Dict[str, Any]] = []
+            for i in range(0, len(ids), HISTORY_PORTION):
+                out += await analyzer.history(ids[i:i + HISTORY_PORTION], until=until, include_series=include_series)
+            return out
+
+    results = asyncio.run(_pulsed(run(), self.name, self.request.id))
+    summary = {"contracts": len(results), "done": sum(1 for r in results if r.get("status") == "done"),
+               "no_events": sum(1 for r in results if r.get("status") == "no_events"),
+               "errors": sum(1 for r in results if r.get("status") in ("error", "not_found")),
+               "snapshots_written": sum(int(r.get("written") or 0) for r in results)}
+    logger.info(f"История оценки закупок ({environment}): {summary}")
+    return {"summary": summary, "results": results}
+
+
 @celery_app.task(bind=True, name="rm_decisions_task", soft_time_limit=600, time_limit=660)
 def rm_decisions_task(self, environment: str = None, push: bool = None, minutes: int = None,
                       contract_ids: List[int] = None) -> Dict[str, Any]:

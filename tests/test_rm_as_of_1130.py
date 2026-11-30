@@ -1,0 +1,160 @@
+"""Анализ закупки на дату (этап 2, 30.11.2026): входные данные на дату, ряд срезов по датам событий, текущий
+результат закупки не меняется."""
+import asyncio
+import json
+import unittest
+from datetime import date
+
+from risk_monitoring import as_of
+from tests.test_rm_package import CARD, DATASET
+
+
+def xml(i, tag, at, risks=(), code=None):
+    """XML ЕИС закупки с событием."""
+    return {"id": i, "card_id": 26, "xml_tag": tag, "eis_version": 1, "exact_date": at[:10],
+            "event": json.dumps({"code": code or tag, "title": tag, "event_at": at}),
+            "risks": json.dumps([{"rule_id": r, "level": 0.6, "confidence": 0.8, "title": r} for r in risks]),
+            "rm_status": "completed"}
+
+
+XMLS = [xml(1, "epNotificationEF2020", "2024-11-12T17:04:17", code="PUR-001"),
+        xml(2, "epProtocolEF2020Final", "2024-11-25T10:00:00", ("PROC-001",), code="PUR-005"),
+        xml(3, "contract", "2024-12-02T12:00:00", code="CON-001"),
+        xml(4, "contractProcedure", "2025-03-01T09:00:00", ("CTR-004",), code="CON-005")]
+FILES = [{"id": 10, "card_id": 26, "xml_source_id": 1, "file_name": "Извещение.pdf", "rm_status": "completed",
+          "risks": json.dumps([{"rule_id": "DOC-004", "level": 0.5, "confidence": 0.7, "title": "x"}])},
+         {"id": 11, "card_id": 26, "xml_source_id": 3, "file_name": "Контракт.pdf", "rm_status": "completed",
+          "risks": "[]"},
+         {"id": 12, "card_id": 26, "xml_source_id": 1, "file_name": "Проект контракта.pdf", "rm_status": "completed",
+          "risks": "[]", "superseded_by": json.dumps({"file_id": 11, "xml_id": 3})},
+         {"id": 13, "card_id": 26, "xml_source_id": None, "file_name": "Без XML.pdf", "rm_status": "completed",
+          "risks": "[]"}]
+
+
+class InputsOnTest(unittest.TestCase):
+    """Отбор входных данных на дату."""
+
+    def item(self):
+        """Закупка: извещение → протокол → контракт → исполнение."""
+        return {"card": dict(CARD), "files": [dict(f) for f in FILES], "xmls": [dict(x) for x in XMLS],
+                "values": {"pz_p5": 1}}
+
+    def test_notice_date(self):
+        """На дату извещения: только его XML и файлы, без контракта, поставщика, протокола и исполнения."""
+        inp = as_of.inputs_on(self.item(), date(2024, 11, 20))
+        self.assertEqual([x["id"] for x in inp["xmls"]], [1])
+        self.assertEqual(sorted(f["id"] for f in inp["files"]), [10, 12, 13])
+        self.assertIsNone(next(f for f in inp["files"] if f["id"] == 12)["superseded_by"])  # замены ещё не было
+        ds = inp["card"]["dataset"]
+        for k in ("supplier", "contract_details", "ispolnenie", "protocol", "procedure"):
+            self.assertNotIn(k, ds)
+        self.assertEqual(ds["izvejenie"]["nmck"], DATASET["izvejenie"]["nmck"])
+        self.assertIn("undated_files:1", inp["approximations"])
+
+    def test_contract_date(self):
+        """После контракта: проект контракта заменён, поставщик есть, исполнения ещё нет."""
+        inp = as_of.inputs_on(self.item(), date(2024, 12, 2))
+        self.assertTrue(next(f for f in inp["files"] if f["id"] == 12)["superseded_by"])
+        ds = inp["card"]["dataset"]
+        self.assertIn("supplier", ds)
+        self.assertIn("protocol", ds)
+        self.assertNotIn("procedure", ds)
+        self.assertEqual(inp["removed"], ["procedure"])
+
+    def test_no_contract_xml_keeps_dataset(self):
+        """Нет ни одного XML контракта (мониторинг начат позже) — разделы карточки не убираются."""
+        item = self.item()
+        item["xmls"] = [XMLS[0]]
+        inp = as_of.inputs_on(item, date(2024, 11, 20))
+        self.assertIn("supplier", inp["card"]["dataset"])
+        self.assertIn("dataset_current", inp["approximations"])
+
+    def test_dates_and_checks(self):
+        """Даты событий без повторов, по возрастанию, с границей; проверки — по дате решения."""
+        self.assertEqual(as_of.xml_dates(XMLS, date(2024, 12, 31)),
+                         [date(2024, 11, 12), date(2024, 11, 25), date(2024, 12, 2)])
+        inp = as_of.inputs_on(self.item(), date(2024, 11, 20), [{"date": "2024-11-15"}, {"date": "2025-01-10"}])
+        self.assertEqual(len(inp["checks"]), 1)
+
+
+class HistoryTest(unittest.TestCase):
+    """Ряд срезов закупки по датам событий."""
+
+    def analyzer(self):
+        """ContractAnalyzer без внешних зависимостей (как в test_rm_package)."""
+        try:
+            from risk_monitoring.contract_analyzer import ContractAnalyzer
+        except ImportError as e:
+            raise unittest.SkipTest(f"нет зависимостей: {e}")
+        an = ContractAnalyzer.__new__(ContractAnalyzer)
+        an.env, an.force, an.push_results, an.llm, an.model, an.stats = "dev", False, False, None, None, {}
+        an.analyze_documents, an.documents, an.http_manager, an.environment, an.use_llm = False, {}, None, "dev", False
+        an.replaced, an.saved, an.patched = [], [], []
+
+        class Repo:
+            async def get_rm_results(s, env, kind, ids):
+                return {}
+
+            async def save_rm_result(s, *a, **k):
+                an.saved.append(a)
+
+            async def replace_history_snapshots(s, env, kind, eid, series, min_delta):
+                an.replaced.append((kind, eid, series))
+                return len(series)
+
+        class Api:
+            async def patch_ai_analysis(s, *a):
+                an.patched.append(a)
+
+        an.repo, an.risk_api = Repo(), Api()
+        data = {"contract_cards.sql": [dict(CARD)], "contract_files.sql": [dict(f) for f in FILES],
+                "contract_xml.sql": [dict(x) for x in XMLS],
+                "contract_rules.sql": [{"card_id": 26, "rule_values": json.dumps({"pz_p5": 1})}]}
+
+        async def query(name, head=(), **lists):
+            return [dict(r) for r in data.get(name, [])]
+
+        an._query = query
+        return an
+
+    def test_series(self):
+        """Срез на каждую дату события; на дату извещения нет рисков протокола и исполнения; ничего не записано
+        во внешнюю БД и в ai_rm_results."""
+        an = self.analyzer()
+        res = asyncio.run(an.history([26, 99], include_series=True))
+        self.assertEqual([r["status"] for r in res], ["done", "not_found"])
+        series = res[0]["series"]
+        self.assertEqual([s["as_of"] for s in series], ["2024-11-12", "2024-11-25", "2024-12-02", "2025-03-01"])
+        first, last = series[0], series[-1]
+        self.assertNotIn("PROC-001", first["risk_codes"])
+        self.assertNotIn("CTR-004", first["risk_codes"])
+        self.assertIn("DOC-004", first["risk_codes"])
+        self.assertIn("PROC-001", series[1]["risk_codes"])
+        self.assertIn("CTR-004", last["risk_codes"])
+        self.assertEqual(first["stage"], "notice")
+        self.assertEqual(last["stage"], "contract")   # в карточке нет сведений об исполнении
+        self.assertEqual((an.saved, an.patched), ([], []))
+        self.assertEqual(an.replaced[0][:2], ("contract", 26))
+        self.assertTrue(all(s["source"] == "history" for s in an.replaced[0][2]))
+
+    def test_until(self):
+        """Граница ряда: до заключения контракта."""
+        res = asyncio.run(self.analyzer().history([26], until="2024-11-30", include_series=True))
+        self.assertEqual([s["as_of"] for s in res[0]["series"]], ["2024-11-12", "2024-11-25"])
+
+
+class SeriesThinningTest(unittest.TestCase):
+    """Ряд прореживается без учёта даты."""
+
+    def test_ignore_date(self):
+        """Тот же балл и коды на другую дату — не изменение для ряда, но изменение для живого среза."""
+        from risk_monitoring import snapshots
+
+        a = {"as_of": "2024-11-12", "score": 30.0, "zone": "green", "risk_codes": ["DOC-004"]}
+        b = dict(a, as_of="2024-11-25")
+        self.assertTrue(snapshots.changed(a, b))
+        self.assertFalse(snapshots.changed(a, b, ignore_date=True))
+
+
+if __name__ == "__main__":
+    unittest.main()
