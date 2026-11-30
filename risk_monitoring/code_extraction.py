@@ -33,6 +33,9 @@ DATE_TAGS = {"signdate": "signing", "contractdate": "signing", "conclusiondate":
              "publishdate": "publication", "protocoldate": "protocol"}
 SUBJECT_TAGS = ("contractsubject", "subject", "purchaseobjectinfo", "purchase_object_info")
 NAME_TAGS = ("fullname", "shortname", "firmname", "organizationname", "orgname", "name")
+REG_NUM_RE = r"\d{19,25}"   # реестровый номер контракта (19 цифр) или закупки (19); не regNum заказчика
+STAGE_TAGS = ("stagename", "stagenumber")          # начало раздела этапов исполнения
+STAGE_DATE_TAGS = ("startdate", "enddate")          # сроки этапов повторяют теги сроков контракта
 NAME_WINDOW = 6   # строк до и после строки с ИНН, где ищется наименование организации
 MAX_ORGS = 20
 
@@ -83,12 +86,23 @@ def parse_xml(text: str) -> Optional[Dict[str, Any]]:
     if not rx.looks_like_flat_xml(text or ""):
         return None
     pairs = _pairs(text)
-    tags = {t for t, _, _ in pairs}
-    eis = bool(tags & set(REG_TAGS))
+    # реестровый номер контракта / закупки — 19+ цифр; regNum заказчика (11 цифр, «03731001113») — не он
+    eis = any(t in REG_TAGS and re.fullmatch(REG_NUM_RE, v) for t, v, _ in pairs)
+    # этапы: сроки и суммы внутри stageInfo — не сроки и не цена контракта (cpElectronicContract, 30.11.2026)
+    first_stage = next((i for i, (t, _, _) in enumerate(pairs) if t in STAGE_TAGS), len(pairs))
     raw: Dict[str, Any] = {"dates": [], "finances": [], "organizations": [], "other_data": []}
     seen_dates = set()
-    for tag, value, line in pairs:
-        if tag in REG_TAGS and re.fullmatch(r"\d{11,25}", value) and not any(
+    for i, (tag, value, line) in enumerate(pairs):
+        prev = pairs[i - 1][0] if i else ""
+        if tag == "price" and prev == "pricetype" and not any(f.get("kind") == "contract_price" for f in raw["finances"]):
+            # cpElectronicContract: contractPriceInfo — priceType, затем price (цена всего контракта); price у
+            # позиций (productInfo) стоит после quantity
+            amount = _amount(value)
+            if amount:
+                raw["finances"].append({"evidence": _ev(line), "kind": "contract_price", "value": amount,
+                                        "currency": "RUB", "context": "Цена контракта (XML: contractPriceInfo)"})
+            continue
+        if tag in REG_TAGS and re.fullmatch(REG_NUM_RE, value) and not any(
                 "Реестровый номер" in str(o.get("value")) for o in raw["other_data"]):
             raw["other_data"].append({"evidence": _ev(line), "value": f"Реестровый номер: {value}"})
         elif tag in NUMBER_TAGS and "contract_number" not in raw and (eis or tag != "number") \
@@ -105,7 +119,8 @@ def parse_xml(text: str) -> Optional[Dict[str, Any]]:
             if amount:
                 raw["finances"].append({"evidence": _ev(line), "kind": "nmck", "value": amount, "currency": "RUB",
                                         "context": f"Начальная (максимальная) цена (XML: {tag})"})
-        elif tag in DATE_TAGS and (eis or tag != "signdate") and DATE_TAGS[tag] not in seen_dates:
+        elif tag in DATE_TAGS and (eis or tag != "signdate") and DATE_TAGS[tag] not in seen_dates \
+                and not (tag in STAGE_DATE_TAGS and i > first_stage):
             m = re.match(r"(\d{4})-(\d{2})-(\d{2})", value)
             iso = rx._iso(m.group(3), m.group(2), m.group(1)) if m else None
             if iso:
@@ -145,6 +160,9 @@ def _organizations(pairs: List[tuple]) -> List[Dict[str, Any]]:
         near = sorted(range(lo, hi), key=lambda j: abs(j - i))
         name = next((pairs[j][1] for j in near if pairs[j][0] in NAME_TAGS and len(pairs[j][1]) >= 3), None)
         kpp = next((pairs[j][1] for j in near if pairs[j][0] == "kpp" and re.fullmatch(r"\d{9}", pairs[j][1])), None)
+        if not name:
+            # ИНН без названия рядом — чаще физлицо (руководитель, контактное лицо), а не сторона контракта
+            continue
         out.append({"evidence": _ev(line), "role": None, "name": name, "inn": value, "kpp": kpp})
         if len(out) >= MAX_ORGS:
             break
