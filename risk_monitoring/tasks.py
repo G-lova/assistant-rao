@@ -794,11 +794,12 @@ async def history_all_state(environment: str) -> Dict[str, Any]:
 
 @celery_app.task(bind=True, name="rm_history_refresh_task", soft_time_limit=10500, time_limit=10800, max_retries=None)
 def rm_history_refresh_task(self, environment: str = None, hours: int = None) -> Dict[str, Any]:
-    """Ежедневное обновление истории: закупки, результат которых сохранён за последние ``hours`` часов.
+    """Страховка истории раз в сутки: закупки, результат которых сохранён за последние ``hours`` часов, а ряд с тех
+    пор не пересобран (:meth:`AIRepo.stale_history_ids`).
 
-    Новые документы — и опоздавшие, с датой события в прошлом, — меняют ряд закупки задним числом; обычный анализ
-    пишет только срез текущего состояния. Задача пересобирает ряд таких закупок. Без модели; ждёт, пока ежедневный
-    прогон не доделан.
+    Обычно ряд пересобирается сразу после этапа закупок ежедневного прогона (``RM_HISTORY_AFTER_DAILY``); сюда
+    попадают закупки, для которых задача не встала, проанализированные через API и пересчитанные по решениям
+    аналитиков. Без модели; ждёт, пока ежедневный прогон не доделан.
 
     Args:
         environment: Окружение (по умолчанию ``DAILY_ENVIRONMENT``).
@@ -823,7 +824,7 @@ def rm_history_refresh_task(self, environment: str = None, hours: int = None) ->
         from configs.http_client_manager import HTTPClientManager
 
         async with HTTPClientManager(timeout=180.0) as mgr, AIRepo() as repo:
-            ids = await repo.recent_result_ids(environment.lower(), "contract", hours)
+            ids = await repo.stale_history_ids(environment.lower(), hours)
             if not ids:
                 return {"contracts": 0}
             return _history_summary(await _history_ids(mgr, repo, environment, ids))

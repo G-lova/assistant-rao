@@ -535,18 +535,35 @@ class AIRepo:
             logger.warning(f"Ряд срезов {kind} {external_id} не записан: {type(e).__name__}: {e}")
             return 0
 
-    async def recent_result_ids(self, env: str, kind: str, hours: int) -> List[int]:
-        """Объекты, результат которых сохранён у нас (``ai_rm_results``) за последние ``hours`` часов: анализ,
-        пересчёт затухания или решений. Закупка, пропущенная как «входные данные не изменились», не сохраняется.
+    async def stale_history_ids(self, env: str, hours: int) -> List[int]:
+        """Закупки, результат которых сохранён за последние ``hours`` часов, а ряд «история на даты» с тех пор не
+        пересобирался. Сохранение пересчётом затухания не в счёт: ряд считает затухание сам.
 
         Returns:
-            List[int]: id во внешней БД по возрастанию.
+            List[int]: id закупок; таблицы срезов нет — пусто.
         """
-        rows = await self.pool.fetch(
-            "SELECT external_id FROM ai_rm_results WHERE env = $1 AND kind = $2 "
-            "AND analyzed_at > NOW() - make_interval(hours => $3::int) ORDER BY external_id",
-            env, kind, int(hours))
-        return [int(r["external_id"]) for r in rows]
+        from risk_monitoring import snapshots
+
+        try:
+            rows = await self.pool.fetch(
+                "SELECT r.external_id, r.ai_analysis->'pipeline'->>'decay_recalc_at' AS decay_at, "
+                "r.ai_analysis->'pipeline'->>'decisions_recalc_at' AS decisions_at, "
+                "r.ai_analysis->>'analyzed_at' AS analyzed_at FROM ai_rm_results r "
+                "WHERE r.env = $1 AND r.kind = 'contract' AND r.analyzed_at > NOW() - make_interval(hours => $2::int) "
+                "AND NOT EXISTS (SELECT 1 FROM rm_snapshots s WHERE s.env = r.env AND s.kind = 'contract' "
+                "AND s.external_id = r.external_id AND s.source = 'history' AND s.recorded_at >= r.analyzed_at) "
+                "ORDER BY r.external_id", env, int(hours))
+        except Exception as e:  # noqa: BLE001
+            if not _undefined_table(e):
+                logger.warning(f"Закупки с устаревшей историей не получены: {type(e).__name__}: {e}")
+            return []
+        out = []
+        for r in rows:
+            ai = {"analyzed_at": r["analyzed_at"],
+                  "pipeline": {"decay_recalc_at": r["decay_at"], "decisions_recalc_at": r["decisions_at"]}}
+            if snapshots.source_of(ai) != "decay":
+                out.append(int(r["external_id"]))
+        return out
 
     async def rm_snapshots(self, env: str, kind: str, external_id: int, since: Optional[str] = None,
                            until: Optional[str] = None) -> List[Dict[str, Any]]:

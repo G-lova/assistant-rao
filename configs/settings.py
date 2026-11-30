@@ -239,6 +239,10 @@ ANALYZE_SUPERSEDED = False
 # Попыток на запрос к модели для чтения, определения типа и извлечения данных (перезапуск модели длится минуты)
 LLM_PROXY_RETRIES = 6
 
+# Миграции базы сервиса через API: GET /admin/migrations, POST /admin/migrations/apply {"confirm": true}
+# (configs/admin_router.py) — тем же кодом, что python -m scripts.apply_migrations
+MIGRATIONS_API_ENABLED = True
+
 # Режим отладки: повторный анализ уже проанализированных файлов и XML (force / recompute в API).
 # В отладке результаты помечаются pipeline.debug и не используются как готовые
 RISK_MONITORING_DEBUG = True
@@ -297,6 +301,10 @@ RM_SNAPSHOT_MIN_SCORE_DELTA = 1.0
 # последние RM_HISTORY_REFRESH_LOOKBACK_HOURS часов (новые и опоздавшие документы меняют ряд задним числом).
 # Только код, без модели; ждёт, пока ежедневный прогон не доделан
 RM_HISTORY_ALL_PAGE = 200
+# Сразу после этапа закупок ежедневного прогона — история пересчитанных закупок отдельной задачей
+RM_HISTORY_AFTER_DAILY = True
+# Страховка раз в сутки: закупки, результат которых сохранён за окно, а ряд с тех пор не пересобран (не встала задача
+# после прогона, анализ через API, решения аналитиков); пересчёт затухания ряд не меняет и не учитывается
 RM_HISTORY_REFRESH_ENABLED = True
 RM_HISTORY_REFRESH_HOUR = 14          # днём: ночью идёт ежедневный прогон
 RM_HISTORY_REFRESH_MINUTE = 23

@@ -222,3 +222,52 @@ class HistoryAllStepTest(unittest.TestCase):
                 self.assertEqual(done["status"], "done")
                 self.assertEqual(store[0]["ai_analysis"]["totals"]["snapshots_written"], 6)
                 self.assertEqual(asyncio.run(t._history_all_step("prod", "old", 0, None))["status"], "stale")
+
+
+class DailyHistoryTest(unittest.TestCase):
+    """История после этапа закупок ежедневного прогона."""
+
+    def test_scheduled(self):
+        """Пересчитанные закупки — одной задачей; нет закупок или выключено — задачи нет."""
+        import sys
+        import types
+        from unittest import mock
+
+        from tests.stubs import stubbed_import
+
+        with stubbed_import("risk_monitoring.daily") as d:
+            run = d.DailyRun.__new__(d.DailyRun) if hasattr(d, "DailyRun") else None
+            if run is None:
+                cls = next(v for v in vars(d).values() if isinstance(v, type) and hasattr(v, "_schedule_history"))
+                run = cls.__new__(cls)
+            run.environment = "prod"
+            task = mock.MagicMock()
+            with mock.patch.dict(sys.modules, {"risk_monitoring.tasks":
+                                               types.SimpleNamespace(rm_contracts_history_task=task)}), \
+                    mock.patch.object(d.settings, "RM_HISTORY_AFTER_DAILY", True):
+                run._schedule_history([5, 3, 5])
+                run._schedule_history([])
+            self.assertEqual(task.apply_async.call_count, 1)
+            self.assertEqual(task.apply_async.call_args.kwargs["kwargs"], {"card_ids": [3, 5]})
+            with mock.patch.dict(sys.modules, {"risk_monitoring.tasks":
+                                               types.SimpleNamespace(rm_contracts_history_task=task)}), \
+                    mock.patch.object(d.settings, "RM_HISTORY_AFTER_DAILY", False):
+                run._schedule_history([1])
+            self.assertEqual(task.apply_async.call_count, 1)
+
+
+class MigrationsPlanTest(unittest.TestCase):
+    """Состояние миграций для GET /admin/migrations."""
+
+    def test_plan_rows(self):
+        """Применённая, ожидающая и изменённая после применения."""
+        import hashlib
+
+        from scripts import apply_migrations as am
+
+        files = am.list_migrations()
+        first, second, last = files[0], files[1], files[-1]
+        done = {first.name: hashlib.sha256(first.read_text(encoding="utf-8").encode()).hexdigest(),
+                second.name: "другая сумма"}
+        rows = {r["name"]: r["status"] for r in am.plan_rows(done)}
+        self.assertEqual((rows[first.name], rows[second.name], rows[last.name]), ("applied", "changed", "pending"))
