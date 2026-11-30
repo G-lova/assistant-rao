@@ -111,8 +111,12 @@ def _filled(v: Any) -> bool:
     return v not in (None, "")
 
 
-def _superseded_on(f: Dict[str, Any], xml_ids_on: set) -> Any:
-    """``superseded_by`` файла на дату: замена действует, если XML новой редакции уже был."""
+def _superseded_on(f: Dict[str, Any], xml_ids_on: set, xml_ids_all: Optional[set] = None) -> Any:
+    """``superseded_by`` файла на дату: замена действует, если XML новой редакции уже был.
+
+    XML новой редакции нет среди XML закупки (не привязан к карточке) — датировать замену нечем, она действует, как
+    в текущем результате: иначе заменённая редакция вернулась бы в оценку на всех датах.
+    """
     sup = f.get("superseded_by")
     if not sup:
         return sup
@@ -121,9 +125,12 @@ def _superseded_on(f: Dict[str, Any], xml_ids_on: set) -> Any:
     if xml_id is None:
         return sup                      # датировать замену нечем — как сейчас
     try:
-        return sup if int(xml_id) in xml_ids_on else None
+        xml_id = int(xml_id)
     except (TypeError, ValueError):
         return sup
+    if xml_ids_all is not None and xml_id not in xml_ids_all:
+        return sup
+    return sup if xml_id in xml_ids_on else None
 
 
 def _group_missing(section: str, all_groups: set) -> bool:
@@ -147,6 +154,7 @@ def inputs_on(item: Dict[str, Any], on: date, checks: Sequence[Dict[str, Any]] =
     xmls = list(item.get("xmls") or [])
     kept = [x for x in xmls if (xml_date(x) or date.max) <= on]
     kept_ids = {int(x["id"]) for x in kept if x.get("id") is not None}
+    all_ids = {int(x["id"]) for x in xmls if x.get("id") is not None}
     all_groups = {_group(x) for x in xmls}
     groups_on = {_group(x) for x in kept}
     files: List[Dict[str, Any]] = []
@@ -158,7 +166,7 @@ def inputs_on(item: Dict[str, Any], on: date, checks: Sequence[Dict[str, Any]] =
         elif int(src) not in kept_ids:
             continue
         g = dict(f)
-        g["superseded_by"] = _superseded_on(f, kept_ids)
+        g["superseded_by"] = _superseded_on(f, kept_ids, all_ids)
         files.append(g)
     card = dict(item.get("card") or {})
     ds = _json(card.get("dataset")) or {}

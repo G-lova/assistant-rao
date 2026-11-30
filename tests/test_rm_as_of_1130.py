@@ -69,6 +69,13 @@ class InputsOnTest(unittest.TestCase):
         self.assertIn("supplier", inp["card"]["dataset"])
         self.assertIn("dataset_current", inp["approximations"])
 
+    def test_superseded_by_foreign_xml(self):
+        """Замена XML, которого нет среди XML закупки, действует на всех датах (датировать нечем)."""
+        item = self.item()
+        item["files"][2]["superseded_by"] = json.dumps({"file_id": 99, "xml_id": 777})
+        inp = as_of.inputs_on(item, date(2024, 11, 20))
+        self.assertTrue(next(f for f in inp["files"] if f["id"] == 12)["superseded_by"])
+
     def test_empty_sections_not_flagged(self):
         """Закупка на стадии извещения: пустые разделы контракта и протокола — не «сведения текущие»."""
         card = dict(CARD, dataset=json.dumps({"izvejenie": DATASET["izvejenie"], "protocol": {"app_count": None},
