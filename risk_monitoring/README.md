@@ -237,6 +237,12 @@ S0 — один запрос по дате: `daily_xml.sql` (сведения о
 пересобран (анализ через API, решения аналитиков, не вставшая задача). Полный проход и страховка ждут, пока
 ежедневный прогон не доделан.
 
+**Правила портала.** Значения правил (`risk_monitoring_evaluation_results`) портал хранит только текущими, поэтому в
+истории правила стадий заключения и исполнения (`zc_*`, `ic_*`) учитываются только с даты первого XML контракта
+(`RM_HISTORY_RULES_BY_STAGE`); убранные сработавшие показатели — в `removed_sections` (`rules:…`). Закупки, у которых
+портал пересчитал правила после их анализа, пересобирает `rm_rules_recalc_task` (каждые `RM_RULES_RECALC_EVERY_MIN`
+минут по `RM_RULES_RECALC_PORTION`; отметка — `ai_rm_results`, `kind = rules_sync`).
+
 **Миграции через API** (`configs/admin_router.py`): `GET /admin/migrations` — состояние, `POST /admin/migrations/apply`
 `{"confirm": true}` — применить ожидающие (тот же код, что `python -m scripts.apply_migrations`, общая блокировка).
 

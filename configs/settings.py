@@ -309,6 +309,15 @@ RM_HISTORY_REFRESH_ENABLED = True
 RM_HISTORY_REFRESH_HOUR = 14          # днём: ночью идёт ежедневный прогон
 RM_HISTORY_REFRESH_MINUTE = 23
 RM_HISTORY_REFRESH_LOOKBACK_HOURS = 26
+# Пересборка закупок после пересчёта правил на портале (risk_monitoring_evaluation_results.calculated_at новее
+# отметки сервиса): каждые RM_RULES_RECALC_EVERY_MIN минут по RM_RULES_RECALC_PORTION закупок; значения не изменились —
+# «без изменений» без модели. Пока ежедневный прогон не доделан — запуск пропускается
+RM_RULES_RECALC_ENABLED = True
+RM_RULES_RECALC_EVERY_MIN = 30
+RM_RULES_RECALC_PORTION = 100
+# История на даты: правила стадий заключения (zc_*) и исполнения (ic_*) учитываются только с даты первого XML
+# контракта; правила процедуры (pz_*) — всегда. Значения правил портал хранит только текущими
+RM_HISTORY_RULES_BY_STAGE = True
 # Пересчёт затухания закупок, которых не касались новые документы (иначе их балл не снижается): раз в неделю
 RISK_DECAY_RECALC_ENABLED = True
 RISK_DECAY_RECALC_WEEKDAY = 1        # понедельник (crontab day_of_week)

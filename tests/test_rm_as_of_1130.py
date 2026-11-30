@@ -285,3 +285,41 @@ class MigrationsPlanTest(unittest.TestCase):
                 second.name: "другая сумма"}
         rows = {r["name"]: r["status"] for r in am.plan_rows(done)}
         self.assertEqual((rows[first.name], rows[second.name], rows[last.name]), ("applied", "changed", "pending"))
+
+
+class RulesByStageTest(unittest.TestCase):
+    """Значения правил портала на дату — по стадии показателя."""
+
+    def test_values_on(self):
+        """До XML контракта: pz — есть, zc / ic — убраны (сработавшие — в списке); после — все; без XML контракта
+        у закупки вообще — все."""
+        v = {"pz_p6": 1, "zc_p1": 1, "ic_p1": 0, "pz_p1": 0}
+        on, dropped = as_of.values_on(v, {"notice", "contract"}, {"notice"})
+        self.assertEqual((on, dropped), ({"pz_p6": 1, "pz_p1": 0}, ["zc_p1"]))
+        self.assertEqual(as_of.values_on(v, {"notice", "contract"}, {"notice", "contract"})[0], v)
+        self.assertEqual(as_of.values_on(v, {"notice"}, {"notice"})[0], v)
+
+    def test_inputs_on_marks_rules(self):
+        """Убранные сработавшие правила видны в removed_sections среза."""
+        item = {"card": dict(CARD), "files": [], "xmls": [dict(x) for x in XMLS],
+                "values": {"pz_p5": 1, "ic_p1": 1}}
+        inp = as_of.inputs_on(item, date(2024, 11, 20))
+        self.assertEqual(inp["values"], {"pz_p5": 1})
+        self.assertIn("rules:ic_p1", inp["removed"])
+
+
+class RulesChangedTest(unittest.TestCase):
+    """Отбор закупок после пересчёта правил портала."""
+
+    def test_rules_changed(self):
+        """Нет отметки или другое время — к пересборке; старые расчёты первыми; порция."""
+        from tests.stubs import stubbed_import
+
+        with stubbed_import("risk_monitoring.tasks") as t:
+            rows = [{"card_id": 1, "calculated_at": "2026-11-19 14:31:59"},
+                    {"card_id": 2, "calculated_at": "2026-11-19 14:30:55"},
+                    {"card_id": 3, "calculated_at": "2026-11-20 09:00:00"}]
+            marks = {1: {"ai_analysis": {"calculated_at": "2026-11-19 14:31:59"}},
+                     3: {"ai_analysis": {"calculated_at": "2026-11-19 10:00:00"}}}
+            self.assertEqual(t.rules_changed(rows, marks, 10), ([2, 3], 2))
+            self.assertEqual(t.rules_changed(rows, {}, 2), ([2, 1], 3))

@@ -111,6 +111,43 @@ def _filled(v: Any) -> bool:
     return v not in (None, "")
 
 
+# показатели правил портала по стадиям (префикс): процедура закупки известна из извещения, заключение и исполнение —
+# только после контракта
+RULE_STAGE_PREFIXES = {"pz_": None, "zc_": "contract", "ic_": "contract"}
+
+
+def values_on(values: Optional[Dict[str, Any]], all_groups: set, groups_on: set) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Значения правил портала на дату по стадии показателя (``RM_HISTORY_RULES_BY_STAGE``).
+
+    Портал хранит значения только текущими. Показатели процедуры (``pz_*``) учитываются всегда; заключения и
+    исполнения (``zc_*``, ``ic_*``) — только если к дате был XML контракта. Нет ни одного XML контракта у закупки
+    (мониторинг начат позже) — датировать нечем, значения как есть. Сработавшие показатели, убранные на дату,
+    возвращаются списком.
+
+    Args:
+        values: ``показатель → значение``.
+        all_groups: Группы всех XML закупки.
+        groups_on: Группы XML, известных к дате.
+
+    Returns:
+        Tuple[Optional[Dict[str, Any]], List[str]]: Значения на дату и убранные сработавшие показатели.
+    """
+    from configs import settings
+
+    if not values or not getattr(settings, "RM_HISTORY_RULES_BY_STAGE", True):
+        return values, []
+    out: Dict[str, Any] = {}
+    dropped: List[str] = []
+    for key, v in values.items():
+        need = next((g for p, g in RULE_STAGE_PREFIXES.items() if str(key).startswith(p)), None)
+        if need and need in all_groups and need not in groups_on:
+            if v not in (0, None, False, "0"):
+                dropped.append(key)
+            continue
+        out[key] = v
+    return out, sorted(dropped)
+
+
 def _superseded_on(f: Dict[str, Any], xml_ids_on: set, xml_ids_all: Optional[set] = None) -> Any:
     """``superseded_by`` файла на дату: замена действует, если XML новой редакции уже был.
 
@@ -171,6 +208,7 @@ def inputs_on(item: Dict[str, Any], on: date, checks: Sequence[Dict[str, Any]] =
     card = dict(item.get("card") or {})
     ds = _json(card.get("dataset")) or {}
     ds_on, removed = dataset_on(ds, all_groups, groups_on)
+    values, rules_dropped = values_on(item.get("values"), all_groups, groups_on)
     card["dataset"] = ds_on
     approx = ["rule_values_current", "analyst_decisions_current", "rule_checks_from_current", "benchmark_skipped"]
     if undated:
@@ -179,6 +217,8 @@ def inputs_on(item: Dict[str, Any], on: date, checks: Sequence[Dict[str, Any]] =
     # пустые разделы (закупка ещё на стадии извещения) пометки не дают
     if any(_filled(ds_on.get(k)) and _group_missing(k, all_groups) for k in ("contract_details", "protocol", "procedure")):
         approx.append("dataset_current")
-    return {"card": card, "files": files, "xmls": kept, "values": item.get("values"),
+    if rules_dropped:
+        removed = removed + [f"rules:{k}" for k in rules_dropped]
+    return {"card": card, "files": files, "xmls": kept, "values": values,
             "checks": [c for c in checks if (_day(c.get("date")) or date.max) <= on],
             "removed": removed, "approximations": approx}

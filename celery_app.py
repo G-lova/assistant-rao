@@ -142,6 +142,7 @@ celery_app.conf.update(
         'rm_contracts_history_task': {'queue': 'risk_monitoring'},  # история оценки на даты (30.11.2026)
         'rm_history_all_task': {'queue': 'risk_monitoring'},
         'rm_history_refresh_task': {'queue': 'risk_monitoring'},
+        'rm_rules_recalc_task': {'queue': 'risk_monitoring'},  # пересборка после пересчёта правил портала
         'rm_typal_clauses_task': {'queue': 'risk_monitoring'},
         'rm_legal_act_task': {'queue': 'risk_monitoring'},
         # публикации экспертов: скачивание, OCR и модель — та же очередь, что у документов экспертиз
@@ -195,6 +196,12 @@ celery_app.conf.update(
             'task': 'rm_decisions_task',
             'schedule': crontab(minute=f"*/{settings.RISK_DECISION_RECALC_EVERY_MIN}"),
             'options': {'queue': 'risk_monitoring', 'expires': beat_expires(settings.RISK_DECISION_RECALC_EVERY_MIN)},
+        },
+        # Пересборка закупок, у которых портал пересчитал правила после их анализа (30.11.2026)
+        'rm-rules-recalc': {
+            'task': 'rm_rules_recalc_task',
+            'schedule': crontab(minute=f"*/{settings.RM_RULES_RECALC_EVERY_MIN}"),
+            'options': {'queue': 'risk_monitoring', 'expires': beat_expires(settings.RM_RULES_RECALC_EVERY_MIN)},
         },
         # История оценки на даты: ряды закупок, пересчитанных за сутки (новые и опоздавшие документы), 30.11.2026
         'rm-history-refresh': {
@@ -262,7 +269,7 @@ celery_app.conf.result_expires = 7 * 24 * 3600
 # это ~5000 записей за 7 дней хранения, rm_daily_resume_task — каждые 30 мин. Итог задачи остаётся в журнале
 # воркера и в событиях Flower (-E).
 NO_RESULT_TASKS = ("rm_decisions_task", "rm_decay_task", "rm_daily_resume_task", "purge_expired_texts_task",
-                   "org_aliases_task")
+                   "org_aliases_task", "rm_rules_recalc_task")
 celery_app.conf.task_annotations = {name: {"ignore_result": True} for name in NO_RESULT_TASKS}
 
 

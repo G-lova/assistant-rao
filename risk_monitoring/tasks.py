@@ -834,6 +834,92 @@ def rm_history_refresh_task(self, environment: str = None, hours: int = None) ->
     return out
 
 
+# ---------------------------------------------------------------- пересборка закупок после пересчёта правил портала
+RULES_SYNC_KIND = "rules_sync"   # ai_rm_results: время расчёта правил, по которому закупка уже пересобрана
+
+
+@celery_app.task(bind=True, name="rm_rules_recalc_task", soft_time_limit=3300, time_limit=3600)
+def rm_rules_recalc_task(self, environment: str = None, push: bool = None, portion: int = None) -> Dict[str, Any]:
+    """Пересборка закупок, у которых портал пересчитал правила после их анализа (30.11.2026).
+
+    Значения правил (``risk_monitoring_evaluation_results``) портал пересчитывает сам, а сервис узнавал об этом, только
+    когда по закупке приходил новый XML: 19.11 массовый пересчёт оставил 1488 закупок стейджа со старым баллом.
+    Задача сравнивает ``calculated_at`` правил с отметкой сервиса (``ai_rm_results``, ``kind = rules_sync``) и
+    пересобирает закупки порциями; если значения на деле не изменились, хэш входа даёт «без изменений» без модели.
+    Пока ежедневный прогон не доделан — пропускает запуск (следующий — по расписанию).
+
+    Args:
+        environment: Окружение (по умолчанию ``DAILY_ENVIRONMENT``).
+        push: Записывать во внешнюю БД (по умолчанию ``DAILY_PUSH``).
+        portion: Закупок за запуск (по умолчанию ``RM_RULES_RECALC_PORTION``).
+
+    Returns:
+        Dict[str, Any]: ``pending`` (ждут пересборки до запуска), ``processed``, ``done``, ``unchanged``, ``errors``.
+    """
+    from configs import settings
+
+    if not getattr(settings, "RM_RULES_RECALC_ENABLED", False):
+        return {"skipped": "RM_RULES_RECALC_ENABLED = False"}
+    environment = environment or settings.DAILY_ENVIRONMENT
+    push = settings.DAILY_PUSH if push is None else push
+    portion = int(portion or settings.RM_RULES_RECALC_PORTION)
+    busy = asyncio.run(_daily_busy(environment))
+    if busy:
+        return {"skipped": f"ежедневный прогон за {busy} не доделан"}
+    out = asyncio.run(_pulsed(_rules_recalc(environment, push, portion), self.name, self.request.id))
+    logger.info(f"Пересборка закупок после пересчёта правил ({environment}): {out}")
+    return out
+
+
+def rules_changed(rows: List[Dict[str, Any]], marks: Dict[int, Dict[str, Any]], portion: int) -> tuple:
+    """Закупки, у которых время расчёта правил не совпадает с отметкой сервиса: старые расчёты первыми.
+
+    Args:
+        rows: ``card_id``, ``calculated_at`` (``rules_calculated.sql``).
+        marks: Отметки сервиса ``id → {ai_analysis: {calculated_at}}``.
+        portion: Сколько взять.
+
+    Returns:
+        tuple: id закупок порции и сколько всего ждут пересборки.
+    """
+    pending = [r for r in rows if r.get("card_id") is not None and str(r.get("calculated_at") or "")[:19]
+               != str(((marks.get(int(r["card_id"])) or {}).get("ai_analysis") or {}).get("calculated_at") or "")[:19]]
+    pending.sort(key=lambda r: (str(r.get("calculated_at") or ""), int(r["card_id"])))
+    return [int(r["card_id"]) for r in pending[:portion]], len(pending)
+
+
+async def _rules_recalc(environment: str, push: bool, portion: int) -> Dict[str, Any]:
+    """Тело :func:`rm_rules_recalc_task` (одна задача за раз — блокировка в Postgres)."""
+    from configs.ai_repo import AIRepo
+    from configs.http_client_manager import HTTPClientManager
+    from risk_monitoring.contract_analyzer import ContractAnalyzer
+
+    env = environment.lower()
+    async with HTTPClientManager(timeout=180.0) as mgr, AIRepo() as repo:
+        async with repo.advisory_lock(f"rm_rules_recalc:{env}") as got:
+            if not got:
+                return {"skipped": "идёт другой запуск"}
+            ca = ContractAnalyzer(mgr, environment, repo, push_results=push, use_llm=True, analyze_documents=False)
+            rows = await ca._query("rules_calculated.sql")
+            when = {int(r["card_id"]): str(r.get("calculated_at") or "")[:19] for r in rows if r.get("card_id") is not None}
+            marks = await repo.get_rm_results(env, RULES_SYNC_KIND, list(when))
+            ids, pending = rules_changed(rows, marks, portion)
+            if not ids:
+                return {"pending": 0, "processed": 0}
+            res = await ca.analyze_ids(ids)
+            by_status: Dict[str, int] = {}
+            done = []
+            for r in res:
+                by_status[r.get("status") or "?"] = by_status.get(r.get("status") or "?", 0) + 1
+                if r.get("status") in ("done", "unchanged", "not_found"):
+                    # отметка — время расчёта, с которым закупка собрана; ошибка — повтор в следующий запуск
+                    done.append((int(r["card_id"]), {"calculated_at": when.get(int(r["card_id"])), "result": r["status"],
+                                                     "pipeline": {"status": "completed"}}, False, None))
+            await repo.save_rm_results(env, RULES_SYNC_KIND, done)
+            return {"pending": pending, "processed": len(ids), "done": by_status.get("done", 0),
+                    "unchanged": by_status.get("unchanged", 0), "errors": by_status.get("error", 0)}
+
+
 @celery_app.task(bind=True, name="rm_decisions_task", soft_time_limit=600, time_limit=660)
 def rm_decisions_task(self, environment: str = None, push: bool = None, minutes: int = None,
                       contract_ids: List[int] = None) -> Dict[str, Any]:
