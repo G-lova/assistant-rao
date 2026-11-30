@@ -43,8 +43,10 @@ class ParseXmlTest(unittest.TestCase):
         """Номер, реестровый номер, цена (не цена позиции), даты, срок, предмет, стороны с КПП."""
         raw = ce.parse_xml(EIS_XML)
         self.assertEqual(raw["contract_number"]["value"], "0373100029526000099")
-        prices = [f for f in raw["finances"] if f["kind"] == "contract_price"]
-        self.assertEqual([p["value"] for p in prices], [1250000.5])
+        # общий тег price (у позиций, этапов) — не цена контракта (30.11.2026: ложный DOC-009)
+        self.assertFalse([f for f in raw["finances"] if f["kind"] == "contract_price"])
+        raw2 = ce.parse_xml(EIS_XML.replace("price: 1250000.50", "contractPrice: 1250000.50") + "amount: 375000\n")
+        self.assertEqual([f["value"] for f in raw2["finances"] if f["kind"] == "contract_price"], [1250000.5])
         self.assertEqual({d["kind"]: d["value"] for d in raw["dates"]},
                          {"signing": "2026-11-10", "contract_start": "2026-11-10", "contract_end": "2026-12-31"})
         self.assertEqual(raw["planned_timeline"]["end_date"], "2026-12-31")
@@ -181,3 +183,56 @@ class ExtractTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LegacyXmlPriceTest(unittest.TestCase):
+    """Сверка с ЕИС не берёт «цены контракта», записанные прежним разбором XML по тегам price / amount."""
+
+    def test_consistency(self):
+        """Старые контексты «(XML: price)» / «(XML: amount)» — без DOC-009; однозначный тег — со сверкой."""
+        from risk_monitoring import contract_package as cp
+
+        p = {"contract_price": 74969666.67, "stage": "execution"}
+        legacy = {"id": 1, "file_name": "Электронный контракт.xml", "detected_type": "docContractDoWorkFiles",
+                  "finances": [{"value": 2500000.0, "context": "Цена контракта (XML: price)"},
+                               {"value": 22490900.0, "context": "Цена контракта (XML: amount)"}]}
+        self.assertEqual(cp.consistency(p, [legacy]), [])
+        new = dict(legacy, finances=[{"value": 2500000.0, "context": "Цена контракта (XML: contractprice)"}])
+        self.assertEqual(len(cp.consistency(p, [new])), 1)
+
+
+class CpElectronicContractTest(unittest.TestCase):
+    """«Электронный контракт.xml» (cpElectronicContract, закупка 0373100111326000004; контактные данные заменены):
+    цена — из contractPriceInfo, а не первой позиции или обеспечения; срок — контракта, а не этапа; regNum заказчика —
+    не реестровый номер; руководитель (ИНН физлица) — не сторона."""
+
+    def _flat(self):
+        """Текст, как его даёт FileReader.read_xml_file: «тег: значение» по концам элементов."""
+        import os
+        import xml.etree.ElementTree as ET
+
+        path = os.path.join(os.path.dirname(__file__), "data", "rm_cp_electronic_contract.xml")
+        lines = []
+        for _, el in ET.iterparse(path, events=("end",)):
+            text = (el.text or "").strip()
+            if text:
+                lines.append(f"{el.tag.split('}')[-1]}: {text}")
+        return "\n".join(lines)
+
+    def test_parse(self):
+        """Цена 74 969 666,67; срок до 25.01.2027 без даты начала этапа II; стороны — заказчик и исполнитель."""
+        from risk_monitoring import contract_package as cp
+
+        raw = ce.parse_xml(self._flat())
+        prices = [f["value"] for f in raw["finances"] if f["kind"] == "contract_price"]
+        self.assertEqual(prices, [74969666.67])
+        dates = {d["kind"]: d["value"] for d in raw["dates"]}
+        self.assertEqual(dates.get("contract_end"), "2027-01-25")
+        self.assertNotIn("contract_start", dates)                   # 2026-08-03 — начало этапа II
+        self.assertEqual(raw["contract_number"]["value"], "06-ОК/Б-2026")
+        self.assertFalse(any(str(o.get("value")).endswith(": 03731001113") for o in raw["other_data"]))
+        self.assertEqual([o["inn"] for o in raw["organizations"]], ["7704097513", "7725649444"])
+        # сверка с ЕИС: расхождения нет
+        f = {"id": 1, "file_name": "Электронный контракт.xml", "detected_type": "docContractDoWorkFiles",
+             "finances": raw["finances"]}
+        self.assertEqual(cp.consistency({"contract_price": 74969666.67, "stage": "execution"}, [f]), [])

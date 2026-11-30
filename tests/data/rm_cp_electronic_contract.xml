@@ -1,0 +1,389 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<ns6:cpElectronicContract schemeVersion="16.1" xmlns="http://zakupki.gov.ru/oos/CPtypes/1" xmlns:ns6="http://zakupki.gov.ru/oos/printform/1" xmlns:ns5="http://zakupki.gov.ru/oos/EPtypes/1" xmlns:ns2="http://zakupki.gov.ru/oos/common/1" xmlns:ns4="http://zakupki.gov.ru/oos/types/1" xmlns:ns3="http://zakupki.gov.ru/oos/base/1">
+    <versionNumber>1</versionNumber>
+    <contractNumber>06-ОК/Б-2026</contractNumber>
+    <docType>1</docType>
+    <mainDocInfo>
+        <id>55280387</id>
+    </mainDocInfo>
+    <customerInfo>
+        <ns2:regNum>03731001113</ns2:regNum>
+        <ns2:consRegistryNum>001Ч0711</ns2:consRegistryNum>
+        <ns2:fullName>ФЕДЕРАЛЬНОЕ ГОСУДАРСТВЕННОЕ БЮДЖЕТНОЕ УЧРЕЖДЕНИЕ "РОССИЙСКАЯ АКАДЕМИЯ ОБРАЗОВАНИЯ"</ns2:fullName>
+        <ns2:shortName>ФГБУ "РОССИЙСКАЯ АКАДЕМИЯ ОБРАЗОВАНИЯ", РОССИЙСКАЯ АКАДЕМИЯ ОБРАЗОВАНИЯ, РАО</ns2:shortName>
+        <ns2:postAddress>Российская Федерация, 119121, Москва, ул ПОГОДИНСКАЯ, 8</ns2:postAddress>
+        <ns2:factAddress>Российская Федерация, 119121, Москва, Погодинская ул, Д.8</ns2:factAddress>
+        <ns2:INN>7704097513</ns2:INN>
+        <ns2:KPP>770401001</ns2:KPP>
+        <OKOPFInfo>
+            <ns3:code>75103</ns3:code>
+            <ns3:singularName>Федеральные государственные бюджетные учреждения</ns3:singularName>
+        </OKOPFInfo>
+        <contactPersonInfo>
+            <ns2:lastName>Иванов</ns2:lastName>
+            <ns2:firstName>Иван</ns2:firstName>
+            <ns2:middleName>Иванович</ns2:middleName>
+        </contactPersonInfo>
+        <email>test@example.ru</email>
+        <contactPhone>70000000000</contactPhone>
+        <customerAccountsDetailsInfo>
+            <customerAccountDetailsInfo>
+                <ns2:sid>268506824</ns2:sid>
+                <ns2:accountType>01</ns2:accountType>
+                <ns2:personalAccountNumber>20736Ч07110</ns2:personalAccountNumber>
+                <ns2:creditOrgName>УФК ПО Г. МОСКВЕ</ns2:creditOrgName>
+                <ns2:detailsCreditOrgText>ОКЦ № 1 ГУ Банка России по ЦФО // УФК ПО Г. МОСКВЕ, г. Москва</ns2:detailsCreditOrgText>
+                <ns2:bankAccountNumber>03214643000000017300</ns2:bankAccountNumber>
+                <ns2:bik>004525988</ns2:bik>
+                <ns2:corrAccountNumber>40102810545370000003</ns2:corrAccountNumber>
+            </customerAccountDetailsInfo>
+        </customerAccountsDetailsInfo>
+    </customerInfo>
+    <participantInfo>
+        <legalEntityRFInfo>
+            <fullName>ОБЩЕСТВО С ОГРАНИЧЕННОЙ ОТВЕТСТВЕННОСТЬЮ "ВЕРКОНТ СЕРВИС"</fullName>
+            <shortName>ООО "ВЕРКОНТ СЕРВИС"</shortName>
+            <INN>7725649444</INN>
+            <KPP>772501001</KPP>
+            <factAddress>115280, Г.МОСКВА, УЛ АВТОЗАВОДСКАЯ, Д. 17, К. 3, 11</factAddress>
+            <postAddress>115280 г. Москва, ул. Автозаводская, д. 17, корп.3, офис 11</postAddress>
+            <email>test@example.ru</email>
+            <contactPhone>70000000000</contactPhone>
+            <informationPersonsInfo>
+                <informationPersonInfo>
+                    <nameInfo>
+                        <ns2:lastName>Иванов</ns2:lastName>
+                        <ns2:firstName>Иван</ns2:firstName>
+                        <ns2:middleName>Иванович</ns2:middleName>
+                    </nameInfo>
+                    <INN>500100732259</INN>
+                    <position>Генеральный директор</position>
+                </informationPersonInfo>
+            </informationPersonsInfo>
+        </legalEntityRFInfo>
+        <contractorRegistryNum>19191634</contractorRegistryNum>
+        <status>
+            <ns3:code>50</ns3:code>
+            <ns3:name>Поставщик (подрядчик, исполнитель), который в соответствии с контрактом обязан привлечь к исполнению контракта субподрядчиков, соисполнителей из числа субъектов малого предпринимательства, социально ориентированных некоммерческих организаций</ns3:name>
+        </status>
+        <participantAccountsDetailsInfo>
+            <electronicContractAccountsDetailsInfo>
+                <electronicContractAccountDetailsInfo>
+                    <ns2:sid>268503584</ns2:sid>
+                    <ns2:accountType>03</ns2:accountType>
+                    <ns2:creditOrgName>ПАО Сбербанк</ns2:creditOrgName>
+                    <ns2:detailsCreditOrgText>ПАО Сбербанк, г. Москва</ns2:detailsCreditOrgText>
+                    <ns2:bankAccountNumber>40702810738000090716</ns2:bankAccountNumber>
+                    <ns2:bik>044525225</ns2:bik>
+                    <ns2:corrAccountNumber>30101810400000000225</ns2:corrAccountNumber>
+                    <ns2:counterparty160Name>ООО "ВЕРКОНТ СЕРВИС"</ns2:counterparty160Name>
+                    <organizationType>L</organizationType>
+                </electronicContractAccountDetailsInfo>
+            </electronicContractAccountsDetailsInfo>
+        </participantAccountsDetailsInfo>
+    </participantInfo>
+    <foundationInfo>
+        <placingWay>
+            <ns3:code>OK20</ns3:code>
+            <ns3:name>Открытый конкурс в электронной форме</ns3:name>
+        </placingWay>
+        <purchaseCode>261770409751377040100100110017490244</purchaseCode>
+        <purchaseNumber>0373100111326000004</purchaseNumber>
+        <protocolInfo>
+            <name>Протокол подведения итогов определения поставщика (подрядчика, исполнителя)</name>
+            <number>ИЭОК1</number>
+            <publishDTInEIS>2026-06-15T00:00:00.000+03:00</publishDTInEIS>
+        </protocolInfo>
+    </foundationInfo>
+    <contractSubjectInfo>
+        <contractSubject>Оказание услуг по экспертизе комплектов закупочной документации организаций, подведомственных Минобрнауки России, с привлечением авторитетных и высококвалифицированных специалистов в сфере наук об образовании с применением информационно-телекоммуникационных технологий</contractSubject>
+        <productsInfo>
+            <productsInfoElectronicContract>
+                <productInfo>
+                    <sid>126801582</sid>
+                    <protocolObjectSid>126364219</protocolObjectSid>
+                    <protocolObjectExternalSid>1-</protocolObjectExternalSid>
+                    <purchaseObjectSid>215460698</purchaseObjectSid>
+                    <indexNum>1</indexNum>
+                    <name>I.1 Актуализация комплекта регламентирующих материалов для организационно-технического и экспертно-аналитического сопровождения экспертной деятельности РАО с привлечением высококвалифицированных и авторитетных специалистов в сфере наук об образовании и иных наук </name>
+                    <OKPD2Info>
+                        <ns3:OKPDCode>74.90.19.190</ns3:OKPDCode>
+                        <ns3:OKPDName>Услуги, предоставляемые прочими научными и техническими консультантами, не включенными в другие группировки</ns3:OKPDName>
+                    </OKPD2Info>
+                    <hierarchyType>ND</hierarchyType>
+                    <type>SERVICE</type>
+                    <sum>2500000.00</sum>
+                    <OKEIInfo>
+                        <ns3:code>876</ns3:code>
+                        <ns3:nationalCode>усл. ед</ns3:nationalCode>
+                        <ns3:name>Условная единица</ns3:name>
+                    </OKEIInfo>
+                    <indicationSubjects>Q</indicationSubjects>
+                    <quantity>1</quantity>
+                    <price>2500000.00</price>
+                    <VATRateInfo>
+                        <ns3:VATCode>R5</ns3:VATCode>
+                        <ns3:VATName>5%</ns3:VATName>
+                    </VATRateInfo>
+                    <isProhibitionForeignPurchaseObjects>false</isProhibitionForeignPurchaseObjects>
+                </productInfo>
+                <productInfo>
+                    <sid>126801583</sid>
+                    <protocolObjectSid>126364220</protocolObjectSid>
+                    <protocolObjectExternalSid>2-</protocolObjectExternalSid>
+                    <purchaseObjectSid>215460700</purchaseObjectSid>
+                    <indexNum>2</indexNum>
+                    <name>II.1 Разработка риск-ориентированной модели мониторинга закупочной деятельности подведомственных Минобрнауки России организаций</name>
+                    <OKPD2Info>
+                        <ns3:OKPDCode>74.90.19.190</ns3:OKPDCode>
+                        <ns3:OKPDName>Услуги, предоставляемые прочими научными и техническими консультантами, не включенными в другие группировки</ns3:OKPDName>
+                    </OKPD2Info>
+                    <hierarchyType>ND</hierarchyType>
+                    <type>SERVICE</type>
+                    <sum>2469666.67</sum>
+                    <OKEIInfo>
+                        <ns3:code>876</ns3:code>
+                        <ns3:nationalCode>усл. ед</ns3:nationalCode>
+                        <ns3:name>Условная единица</ns3:name>
+                    </OKEIInfo>
+                    <indicationSubjects>Q</indicationSubjects>
+                    <quantity>1</quantity>
+                    <price>2469666.67</price>
+                    <VATRateInfo>
+                        <ns3:VATCode>R5</ns3:VATCode>
+                        <ns3:VATName>5%</ns3:VATName>
+                    </VATRateInfo>
+                    <isProhibitionForeignPurchaseObjects>false</isProhibitionForeignPurchaseObjects>
+                </productInfo>
+                <productInfo>
+                    <sid>126801584</sid>
+                    <protocolObjectSid>126364221</protocolObjectSid>
+                    <protocolObjectExternalSid>3-</protocolObjectExternalSid>
+                    <purchaseObjectSid>215460701</purchaseObjectSid>
+                    <indexNum>3</indexNum>
+                    <name>II.2 Разработка и внедрение модуля технологического обеспечения риск-мониторинга организаций, подведомственных Минобрнауки России</name>
+                    <OKPD2Info>
+                        <ns3:OKPDCode>74.90.19.190</ns3:OKPDCode>
+                        <ns3:OKPDName>Услуги, предоставляемые прочими научными и техническими консультантами, не включенными в другие группировки</ns3:OKPDName>
+                    </OKPD2Info>
+                    <hierarchyType>ND</hierarchyType>
+                    <type>SERVICE</type>
+                    <sum>10000000.00</sum>
+                    <OKEIInfo>
+                        <ns3:code>876</ns3:code>
+                        <ns3:nationalCode>усл. ед</ns3:nationalCode>
+                        <ns3:name>Условная единица</ns3:name>
+                    </OKEIInfo>
+                    <indicationSubjects>Q</indicationSubjects>
+                    <quantity>1</quantity>
+                    <price>10000000.00</price>
+                    <VATRateInfo>
+                        <ns3:VATCode>R5</ns3:VATCode>
+                        <ns3:VATName>5%</ns3:VATName>
+                    </VATRateInfo>
+                    <isProhibitionForeignPurchaseObjects>false</isProhibitionForeignPurchaseObjects>
+                </productInfo>
+                <productInfo>
+                    <sid>126801585</sid>
+                    <protocolObjectSid>126364222</protocolObjectSid>
+                    <protocolObjectExternalSid>4-</protocolObjectExternalSid>
+                    <purchaseObjectSid>215460702</purchaseObjectSid>
+                    <indexNum>4</indexNum>
+                    <name>II.3 Экспертиза комплектов закупочной документации организаций, подведомственных Минобрнауки России (2 волна)</name>
+                    <OKPD2Info>
+                        <ns3:OKPDCode>74.90.19.190</ns3:OKPDCode>
+                        <ns3:OKPDName>Услуги, предоставляемые прочими научными и техническими консультантами, не включенными в другие группировки</ns3:OKPDName>
+                    </OKPD2Info>
+                    <hierarchyType>ND</hierarchyType>
+                    <type>SERVICE</type>
+                    <sum>33000000.00</sum>
+                    <OKEIInfo>
+                        <ns3:code>876</ns3:code>
+                        <ns3:nationalCode>усл. ед</ns3:nationalCode>
+                        <ns3:name>Условная единица</ns3:name>
+                    </OKEIInfo>
+                    <indicationSubjects>Q</indicationSubjects>
+                    <quantity>1</quantity>
+                    <price>33000000.00</price>
+                    <VATRateInfo>
+                        <ns3:VATCode>R5</ns3:VATCode>
+                        <ns3:VATName>5%</ns3:VATName>
+                    </VATRateInfo>
+                    <isProhibitionForeignPurchaseObjects>false</isProhibitionForeignPurchaseObjects>
+                </productInfo>
+                <productInfo>
+                    <sid>126801586</sid>
+                    <protocolObjectSid>126364223</protocolObjectSid>
+                    <protocolObjectExternalSid>5-</protocolObjectExternalSid>
+                    <purchaseObjectSid>215460699</purchaseObjectSid>
+                    <indexNum>5</indexNum>
+                    <name>I.2 Экспертиза комплектов закупочной документации организаций, подведомственных Минобрнауки России (1 волна)</name>
+                    <OKPD2Info>
+                        <ns3:OKPDCode>74.90.19.190</ns3:OKPDCode>
+                        <ns3:OKPDName>Услуги, предоставляемые прочими научными и техническими консультантами, не включенными в другие группировки</ns3:OKPDName>
+                    </OKPD2Info>
+                    <hierarchyType>ND</hierarchyType>
+                    <type>SERVICE</type>
+                    <sum>27000000.00</sum>
+                    <OKEIInfo>
+                        <ns3:code>876</ns3:code>
+                        <ns3:nationalCode>усл. ед</ns3:nationalCode>
+                        <ns3:name>Условная единица</ns3:name>
+                    </OKEIInfo>
+                    <indicationSubjects>Q</indicationSubjects>
+                    <quantity>1</quantity>
+                    <price>27000000.00</price>
+                    <VATRateInfo>
+                        <ns3:VATCode>R5</ns3:VATCode>
+                        <ns3:VATName>5%</ns3:VATName>
+                    </VATRateInfo>
+                    <isProhibitionForeignPurchaseObjects>false</isProhibitionForeignPurchaseObjects>
+                </productInfo>
+            </productsInfoElectronicContract>
+        </productsInfo>
+    </contractSubjectInfo>
+    <contractConditionsInfo>
+        <contractExecutionTermsInfo>
+            <notRelativeTermsInfo>
+                <isFromConclusionDate>true</isFromConclusionDate>
+                <endDate>2027-01-25</endDate>
+            </notRelativeTermsInfo>
+        </contractExecutionTermsInfo>
+        <stagesInfo>
+            <stageInfo>
+                <sid>46996461</sid>
+                <purchaseStageSid>20606720</purchaseStageSid>
+                <stageName>I Этап</stageName>
+                <termsInfo>
+                    <notRelativeTermsInfo>
+                        <isFromConclusionDate>true</isFromConclusionDate>
+                        <endDate>2026-09-29</endDate>
+                    </notRelativeTermsInfo>
+                </termsInfo>
+                <paymentsSumInfo>
+                    <paymentsSum>29500000.00</paymentsSum>
+                    <advancePaymentSumInfo>
+                        <sum>0.00</sum>
+                        <sumInPercents>0.0</sumInPercents>
+                    </advancePaymentSumInfo>
+                    <nonbudgetFinancingsInfo>
+                        <sid>57331118</sid>
+                        <KVR>244</KVR>
+                        <paymentYearsInfo>
+                            <paymentYearInfo>
+                                <paymentYear>2026</paymentYear>
+                                <paymentSum>29500000.00</paymentSum>
+                            </paymentYearInfo>
+                        </paymentYearsInfo>
+                    </nonbudgetFinancingsInfo>
+                </paymentsSumInfo>
+            </stageInfo>
+            <stageInfo>
+                <sid>46996462</sid>
+                <purchaseStageSid>20605623</purchaseStageSid>
+                <stageName>II Этап</stageName>
+                <termsInfo>
+                    <notRelativeTermsInfo>
+                        <startDate>2026-08-03</startDate>
+                        <endDate>2027-01-25</endDate>
+                    </notRelativeTermsInfo>
+                </termsInfo>
+                <paymentsSumInfo>
+                    <paymentsSum>45469666.67</paymentsSum>
+                    <advancePaymentSumInfo>
+                        <sum>0.00</sum>
+                        <sumInPercents>0.0</sumInPercents>
+                    </advancePaymentSumInfo>
+                    <nonbudgetFinancingsInfo>
+                        <sid>57331119</sid>
+                        <KVR>244</KVR>
+                        <paymentYearsInfo>
+                            <paymentYearInfo>
+                                <paymentYear>2026</paymentYear>
+                                <paymentSum>45469666.67</paymentSum>
+                            </paymentYearInfo>
+                        </paymentYearsInfo>
+                    </nonbudgetFinancingsInfo>
+                </paymentsSumInfo>
+            </stageInfo>
+        </stagesInfo>
+        <deliveryPlaceInfo>
+            <byGARInfo>
+                <ns2:sid>39216031</ns2:sid>
+                <ns2:countryInfo>
+                    <ns3:countryCode>643</ns3:countryCode>
+                    <ns3:countryFullName>Российская Федерация</ns3:countryFullName>
+                </ns2:countryInfo>
+                <ns2:GARInfo>
+                    <ns2:GARGuid>0c5b2444-70a0-4932-980c-b4dc0d3f02b5</ns2:GARGuid>
+                    <ns2:GARAddress>г Москва</ns2:GARAddress>
+                </ns2:GARInfo>
+                <ns2:deliveryPlace>Москва, Погодинская улица, 8</ns2:deliveryPlace>
+            </byGARInfo>
+        </deliveryPlaceInfo>
+        <contractGuaranteeInfo>
+            <isContractGuarantee>true</isContractGuarantee>
+            <part>30.0</part>
+            <amount>22490900.00</amount>
+            <procedureInfo>Обеспечение исполнения Контракта, обеспечение гарантийных обязательств (предоставляется в случае установления соответствующего требования) осуществляется в срок и в порядке, с соблюдением требований, предусмотренных ст. 96 Федерального закона № 44-ФЗ. Исполнение Контракта, гарантийные обязательства могут обеспечиваться предоставлением безотзывной независимой гарантии, соответствующей требованиям ст. 45 Федерального закона № 44-ФЗ, или внесением денежных средств на указанный счет заказчика.&#13;
+Способ обеспечения исполнения Контракта, гарантийных обязательств определяется участником закупки, с которым заключается Контракт, самостоятельно.&#13;
+Контракт заключается после предоставления участником закупки, с которым заключается Контракт, обеспечения исполнения Контракта в соответствии с Федеральным законом № 44-ФЗ.&#13;
+В случае не предоставления участником закупки, с которым заключается Контракт, обеспечения исполнения Контракта в срок, установленный для заключения контракта, такой участник считается уклонившимся от заключения Контракта.&#13;
+В случае если Участником закупки предложена цена контракта (сумма цен единиц товара/работы/услуги), которая на 25 и более процентов ниже начальной (максимальной) цены Контракта или начальной суммы цен единиц товара/работы/услуги, предоставляется обеспечение исполнения контракта с учетом положений ст. 37 Федерального закона № 44-ФЗ.&#13;
+В случае установления Заказчиком требования об обеспечении гарантийных обязательств оформление документа о приемке (за исключением отдельного этапа исполнения Контракта) поставленного товара, выполненной работы (ее результатов), оказанной услуги осуществляется после предоставления поставщиком (подрядчиком, исполнителем) такого обеспечения в соответствии с Федеральным законом № 44-ФЗ в порядке и в сроки, которые установлены контрактом. В случае если участником закупки, с которым заключается Контракт, является казенное учреждение, то предоставление обеспечения исполнения Контракта и обеспечение гарантийных обязательст</procedureInfo>
+        </contractGuaranteeInfo>
+        <subcontractorsAttractionConditionsInfo>
+            <subcontractorsAttractionVolume>50.0</subcontractorsAttractionVolume>
+            <responsibility>В виде штрафа в размере 5% от объема привлечения субподрядчиков, соисполнителей из числа СМП, СОНО</responsibility>
+        </subcontractorsAttractionConditionsInfo>
+        <otherConditionsInfo>
+            <oneSideRejection>true</oneSideRejection>
+        </otherConditionsInfo>
+        <isExecutionStagesTerms>false</isExecutionStagesTerms>
+    </contractConditionsInfo>
+    <contractFinancingInfo>
+        <financingSourcesInfo>
+            <nonbudgetFinancingsInfo>
+                <selfFunds>true</selfFunds>
+            </nonbudgetFinancingsInfo>
+            <bankSupportContractRequiredInfo>
+                <ns2:bankSupportContractRequired>false</ns2:bankSupportContractRequired>
+            </bankSupportContractRequiredInfo>
+        </financingSourcesInfo>
+        <contractPriceInfo>
+            <priceType>P</priceType>
+            <price>74969666.67</price>
+            <currencyInfo>
+                <ns3:code>RUB</ns3:code>
+                <ns3:name>РОССИЙСКИЙ РУБЛЬ</ns3:name>
+            </currencyInfo>
+        </contractPriceInfo>
+        <paymentProcedureInfo>
+            <holdCashCondition>true</holdCashCondition>
+            <amountsReducedByTaxes>false</amountsReducedByTaxes>
+        </paymentProcedureInfo>
+        <paymentsInfo>
+            <paymentYearsInfo>
+                <paymentYearInfo>
+                    <paymentYear>2026</paymentYear>
+                    <paymentSum>74969666.67</paymentSum>
+                </paymentYearInfo>
+                <paymentsSum>74969666.67</paymentsSum>
+            </paymentYearsInfo>
+        </paymentsInfo>
+    </contractFinancingInfo>
+    <attachmentsInfo>
+        <attachmentInfo>
+            <publishedContentId>BA56EDD93FE94BDD92256EF9C7267975</publishedContentId>
+            <fileName>06-ОК_Б-2026.docx</fileName>
+            <docDescription>06-ОК_Б-2026</docDescription>
+            <contentId>BA56EDD93FE94BDD92256EF9C7267975</contentId>
+            <fileSize>82087</fileSize>
+            <fileFingerPrint>NzFDQjFDODU0NTdBRDRFQTc2RTlBMzQ5QzQ0NzA1NTI0M0VEQjEyMDJEQjYzRUQ5REM5RjExNzRBNDZDNDhBRA==</fileFingerPrint>
+        </attachmentInfo>
+    </attachmentsInfo>
+    <printFormFieldsInfo>
+        <revisionNumber>1</revisionNumber>
+        <isEstimateContract>false</isEstimateContract>
+    </printFormFieldsInfo>
+</ns6:cpElectronicContract>
