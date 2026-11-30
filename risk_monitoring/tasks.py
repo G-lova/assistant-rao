@@ -564,6 +564,50 @@ def rm_decay_task(self, environment: str = None, push: bool = None) -> Dict[str,
     return out
 
 
+@celery_app.task(bind=True, name="rm_snapshots_seed_task", soft_time_limit=3500, time_limit=3600)
+def rm_snapshots_seed_task(self, environment: str, kinds: List[str] = None) -> Dict[str, Any]:
+    """Начальное заполнение срезов оценки (``rm_snapshots``) из сохранённых результатов закупок и организаций.
+
+    Срезы копятся с момента выката при каждом сохранении результата; эта задача один раз добавляет срез текущего
+    состояния тем объектам, у которых срезов ещё нет, с ``source = seed``. Объект, у которого срез уже есть и не
+    отличается, пропускается — повторный запуск безопасен. Модель и внешняя БД не используются.
+
+    Args:
+        environment: Окружение.
+        kinds: Виды результатов (по умолчанию ``contract`` и ``organisation``).
+
+    Returns:
+        Dict[str, Any]: По виду — ``checked`` (результатов просмотрено), ``written`` (срезов записано).
+    """
+    from risk_monitoring import snapshots
+
+    kinds = [k for k in (kinds or snapshots.KINDS) if k in snapshots.KINDS]
+
+    async def run() -> Dict[str, Any]:
+        """Постраничный обход ``ai_rm_results`` по 500."""
+        from configs.ai_repo import AIRepo
+
+        env = environment.lower()
+        out: Dict[str, Any] = {}
+        async with AIRepo() as repo:
+            for kind in kinds:
+                stat = out.setdefault(kind, {"checked": 0, "written": 0})
+                after = 0
+                while True:
+                    rows = await repo.list_rm_page(env, kind, after, 500)
+                    if not rows:
+                        break
+                    after = rows[-1]["external_id"]
+                    stat["checked"] += len(rows)
+                    stat["written"] += await repo.save_rm_snapshots(
+                        env, kind, [(r["external_id"], r["ai_analysis"] or {}) for r in rows], source="seed")
+        return out
+
+    out = asyncio.run(_pulsed(run(), self.name, self.request.id))
+    logger.info(f"Срезы оценки, начальное заполнение ({environment}): {out}")
+    return out
+
+
 @celery_app.task(bind=True, name="rm_decisions_task", soft_time_limit=600, time_limit=660)
 def rm_decisions_task(self, environment: str = None, push: bool = None, minutes: int = None,
                       contract_ids: List[int] = None) -> Dict[str, Any]:

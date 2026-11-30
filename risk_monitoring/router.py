@@ -14,6 +14,8 @@
   готовая сводка;
 * ``POST /risk-monitoring/summary/{week|month}`` — сводка за неделю / месяц из ежедневных сводок;
   ``GET /risk-monitoring/summary/{week|month}/{period}`` — готовая сводка (``2026-W43`` / ``2026-10``);
+* ``GET /risk-monitoring/snapshots/{contract|organisation}/{id}`` — срезы оценки объекта по датам;
+  ``POST /risk-monitoring/snapshots/seed`` — начальное заполнение срезов из сохранённых результатов;
 * статус задачи — существующий ``GET /task/{task_id}``.
 
 Окружение внешней системы — заголовок ``X-API-Database`` (как в остальных эндпоинтах).
@@ -652,3 +654,85 @@ async def reparse_checks_endpoint(req: ReparseChecksRequest,
     task = rm_reparse_checks_task.apply_async(
         kwargs={"environment": x_api_database, "since": req.since, "push": req.push}, queue="risk_monitoring")
     return {"task_id": task.id, "since": req.since, "status": "queued"}
+
+
+# ---------------------------------------------------------------- срезы оценки на дату (этап 1, 30.11.2026)
+class SnapshotsSeedRequest(BaseModel):
+    """Начальное заполнение срезов оценки.
+
+    Attributes:
+        kinds: Виды: ``contract``, ``organisation`` (по умолчанию оба).
+    """
+
+    kinds: Optional[List[str]] = None
+
+
+@router.post("/snapshots/seed", status_code=status.HTTP_202_ACCEPTED)
+async def seed_snapshots(req: SnapshotsSeedRequest,
+                         x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Ставит в очередь начальное заполнение срезов оценки (``rm_snapshots``) из сохранённых у нас результатов.
+
+    Объектам без срезов добавляется срез текущего состояния (``source = seed``); повторный запуск ничего не
+    дублирует. Только внутренняя БД сервиса, без модели и без записи во внешнюю систему.
+
+    Args:
+        req: Виды объектов.
+        x_api_database: Окружение внешней системы.
+
+    Returns:
+        dict: ``task_id`` (статус — ``GET /task/{task_id}``).
+
+    Raises:
+        HTTPException: 400 — неизвестный вид.
+    """
+    from risk_monitoring import snapshots
+    from risk_monitoring.tasks import rm_snapshots_seed_task
+
+    bad = [k for k in (req.kinds or []) if k not in snapshots.KINDS]
+    if bad:
+        raise HTTPException(status_code=400, detail=f"Неизвестный вид: {', '.join(bad)}; допустимы: "
+                                                    f"{', '.join(snapshots.KINDS)}")
+    task = rm_snapshots_seed_task.apply_async(args=[x_api_database, req.kinds], queue="risk_monitoring")
+    return {"task_id": task.id, "status": "queued"}
+
+
+@router.get("/snapshots/{kind}/{external_id}")
+async def get_snapshots(kind: str, external_id: int, since: Optional[str] = None, until: Optional[str] = None,
+                        x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Срезы оценки закупки или организации по дате состояния (старые первыми).
+
+    Args:
+        kind: ``contract`` (id карточки закупки) или ``organisation`` (id организации).
+        external_id: id во внешней БД.
+        since: С даты ``ГГГГ-ММ-ДД`` включительно.
+        until: По дату ``ГГГГ-ММ-ДД`` включительно.
+        x_api_database: Окружение внешней системы.
+
+    Returns:
+        dict: ``kind``, ``id``, ``snapshots`` — срезы (``as_of``, ``source``, ``score``, ``zone``, ``stage``,
+        ``risk_codes``, ``recorded_at`` …).
+
+    Raises:
+        HTTPException: 400 — неизвестный вид или неверная дата; 503 — срезы ещё не ведутся (нет таблицы).
+    """
+    from datetime import date
+
+    from configs.ai_repo import AIRepo, _undefined_table
+    from risk_monitoring import snapshots
+
+    if kind not in snapshots.KINDS:
+        raise HTTPException(status_code=400, detail=f"Вид — {' или '.join(snapshots.KINDS)}")
+    for v in (since, until):
+        if v:
+            try:
+                date.fromisoformat(v)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Дата — ГГГГ-ММ-ДД")
+    async with AIRepo() as repo:
+        try:
+            rows = await repo.rm_snapshots(x_api_database.lower(), kind, external_id, since, until)
+        except Exception as e:  # noqa: BLE001
+            if _undefined_table(e):
+                raise HTTPException(status_code=503, detail="Срезы оценки ещё не ведутся: нет таблицы rm_snapshots")
+            raise
+    return {"kind": kind, "id": external_id, "snapshots": rows}
