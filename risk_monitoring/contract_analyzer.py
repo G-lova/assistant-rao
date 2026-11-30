@@ -538,7 +538,8 @@ class ContractAnalyzer:
         res = {"card_id": cid, "status": "done", "dates": len(dates), "written": written,
                "first": brief(series[0]) if series else None, "last": brief(series[-1]) if series else None}
         if include_series:
-            res["series"] = [{k: s.get(k) for k in ("as_of", "score", "zone", "stage", "risk_codes", "files", "xml",
+            res["series"] = [{k: s.get(k) for k in ("as_of", "score", "zone", "stage", "risk_codes", "risk_weights",
+                                                    "files", "xml",
                                                     "removed_sections", "approximations")} for s in series]
         progress.note(f"история: дат {len(dates)}, срезов записано {written}")
         return res

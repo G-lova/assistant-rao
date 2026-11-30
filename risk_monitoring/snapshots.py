@@ -78,6 +78,21 @@ def _risk_codes(ai: Dict[str, Any]) -> List[str]:
     return sorted({r.get("rule_id") for r in items if isinstance(r, dict) and r.get("rule_id")})
 
 
+def _risk_weights(ai: Dict[str, Any]) -> Dict[str, float]:
+    """``код → уровень × уверенность × затухание`` (самый сильный риск кода), с округлением до 0,001."""
+    out: Dict[str, float] = {}
+    for r in list(ai.get("risks") or []) + list(ai.get("composite_risks") or []):
+        if not isinstance(r, dict) or not r.get("rule_id"):
+            continue
+        try:
+            w = float(r.get("level") or 0) * float(r.get("confidence") or 0) * \
+                float(1.0 if r.get("decay_factor") is None else r["decay_factor"])
+        except (TypeError, ValueError):
+            continue
+        out[r["rule_id"]] = round(max(w, out.get(r["rule_id"], 0.0)), 3)
+    return dict(sorted(out.items()))
+
+
 def contract_snapshot(ai: Dict[str, Any], today: Optional[date] = None) -> Optional[Dict[str, Any]]:
     """Срез закупки из её ``ai_analysis``.
 
@@ -110,6 +125,8 @@ def contract_snapshot(ai: Dict[str, Any], today: Optional[date] = None) -> Optio
         "zone": prof.get("zone"),
         "stage": (ai.get("passport") or {}).get("stage"),
         "risk_codes": _risk_codes(ai),
+        # сила каждого риска в балле: уровень × уверенность × затухание — для сверки ряда с текущим результатом
+        "risk_weights": _risk_weights(ai),
         "last_event_date": last_event,
         "events": len(events),
         "analyzed_at": ai.get("analyzed_at"),
