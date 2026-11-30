@@ -292,6 +292,15 @@ RM_SNAPSHOTS_ENABLED = True
 # Новый срез — при изменении балла не меньше чем на столько пунктов (или зоны, стадии, кодов рисков, Псвод):
 # затухание сдвигает балл ежедневно на доли пункта, такие сдвиги срезов не порождают
 RM_SNAPSHOT_MIN_SCORE_DELTA = 1.0
+# История оценки на даты (этап 2): полный проход по всем проанализированным закупкам — страницами по столько
+# закупок (POST /risk-monitoring/contracts/history/all), и ежедневное обновление рядов закупок, пересчитанных за
+# последние RM_HISTORY_REFRESH_LOOKBACK_HOURS часов (новые и опоздавшие документы меняют ряд задним числом).
+# Только код, без модели; ждёт, пока ежедневный прогон не доделан
+RM_HISTORY_ALL_PAGE = 200
+RM_HISTORY_REFRESH_ENABLED = True
+RM_HISTORY_REFRESH_HOUR = 14          # днём: ночью идёт ежедневный прогон
+RM_HISTORY_REFRESH_MINUTE = 23
+RM_HISTORY_REFRESH_LOOKBACK_HOURS = 26
 # Пересчёт затухания закупок, которых не касались новые документы (иначе их балл не снижается): раз в неделю
 RISK_DECAY_RECALC_ENABLED = True
 RISK_DECAY_RECALC_WEEKDAY = 1        # понедельник (crontab day_of_week)

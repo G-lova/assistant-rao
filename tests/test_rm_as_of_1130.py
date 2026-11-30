@@ -158,3 +158,67 @@ class SeriesThinningTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HistoryAllStepTest(unittest.TestCase):
+    """Полный проход истории: страницы, ход прохода, чужой проход не продолжается."""
+
+    def test_pages(self):
+        """Две страницы по 2 закупки, затем «готово»; шаг прежнего прохода — stale."""
+        import types
+        from unittest import mock
+
+        from tests.stubs import stubbed_import
+
+        with stubbed_import("risk_monitoring.tasks") as t:
+            store = {0: {"ai_analysis": {"run_id": "r1", "status": "running", "totals": {}}}}
+            ids = [{"external_id": i} for i in (3, 5, 8)]
+
+            class Repo:
+                """Внутренняя БД: ход прохода и результаты закупок."""
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *a):
+                    return None
+
+                async def get_rm_results(self, env, kind, keys):
+                    return {0: store[0]} if kind == t.HISTORY_RUN_KIND else {}
+
+                async def save_rm_result(self, env, kind, eid, ai, pushed):
+                    store[0] = {"ai_analysis": ai}
+
+                async def list_rm_page(self, env, kind, after, limit):
+                    return [r for r in ids if r["external_id"] > after][:limit]
+
+            class Mgr:
+                """HTTP-менеджер."""
+
+                def __init__(self, **kw):
+                    pass
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *a):
+                    return None
+
+            async def fake_history(mgr, repo, env, card_ids, until=None, include_series=False):
+                return [{"card_id": i, "status": "done", "written": 2} for i in card_ids]
+
+            import configs.settings as cfg
+
+            with mock.patch.dict("sys.modules", {"configs.ai_repo": types.SimpleNamespace(AIRepo=Repo),
+                                                 "configs.http_client_manager":
+                                                     types.SimpleNamespace(HTTPClientManager=Mgr)}), \
+                    mock.patch.object(t, "_history_ids", fake_history), \
+                    mock.patch.object(cfg, "RM_HISTORY_ALL_PAGE", 2):
+                first = asyncio.run(t._history_all_step("prod", "r1", 0, None))
+                self.assertEqual((first["status"], first["after_id"]), ("running", 5))
+                second = asyncio.run(t._history_all_step("prod", "r1", 5, None))
+                self.assertEqual(second["after_id"], 8)
+                done = asyncio.run(t._history_all_step("prod", "r1", 8, None))
+                self.assertEqual(done["status"], "done")
+                self.assertEqual(store[0]["ai_analysis"]["totals"]["snapshots_written"], 6)
+                self.assertEqual(asyncio.run(t._history_all_step("prod", "old", 0, None))["status"], "stale")

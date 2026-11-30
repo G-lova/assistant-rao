@@ -17,6 +17,8 @@
 * ``GET /risk-monitoring/snapshots/{contract|organisation}/{id}`` — срезы оценки объекта по датам;
   ``POST /risk-monitoring/snapshots/seed`` — начальное заполнение срезов из сохранённых результатов;
 * ``POST /risk-monitoring/contracts/history`` — история оценки закупок на даты их событий (только код, ряд срезов);
+  ``POST /risk-monitoring/contracts/history/all`` — то же по всем проанализированным закупкам (фоном, страницами),
+  ``GET /risk-monitoring/contracts/history/all`` — ход прохода;
 * статус задачи — существующий ``GET /task/{task_id}``.
 
 Окружение внешней системы — заголовок ``X-API-Database`` (как в остальных эндпоинтах).
@@ -795,3 +797,60 @@ async def contracts_history(req: HistoryRequest, x_api_database: str = Header(de
         queue="risk_monitoring")
     return {"task_id": task.id, "status": "queued", "contracts": len(req.ids),
             "organisations": len(req.organisation_ids)}
+
+
+class HistoryAllRequest(BaseModel):
+    """Полный проход истории оценки.
+
+    Attributes:
+        until: Последняя дата рядов ``ГГГГ-ММ-ДД`` (по умолчанию — все события).
+        restart: Начать заново, даже если проход идёт.
+    """
+
+    until: Optional[str] = None
+    restart: bool = False
+
+
+@router.post("/contracts/history/all", status_code=status.HTTP_202_ACCEPTED)
+async def contracts_history_all(req: HistoryAllRequest,
+                                x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Запускает историю оценки по всем закупкам, у которых есть результат анализа (фоном, страницами по
+    ``RM_HISTORY_ALL_PAGE``). Без модели; ждёт, пока ежедневный прогон не доделан. Идущий проход без ``restart`` не
+    перезапускается — возвращается его ход.
+
+    Args:
+        req: Дата окончания рядов, перезапуск.
+        x_api_database: Окружение внешней системы.
+
+    Returns:
+        dict: Ход прохода (``run_id``, ``status``, ``after_id``, ``totals``), ``started``.
+
+    Raises:
+        HTTPException: 400 — неверная дата.
+    """
+    from datetime import date
+
+    from risk_monitoring.tasks import start_history_all
+
+    if req.until:
+        try:
+            date.fromisoformat(req.until)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="until — ГГГГ-ММ-ДД")
+    return await start_history_all(x_api_database, req.until, req.restart)
+
+
+@router.get("/contracts/history/all")
+async def contracts_history_all_state(x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Ход полного прохода истории оценки: ``status`` (``running`` / ``done``), ``after_id`` — последний обработанный
+    id закупки, ``totals`` — закупок, со срезами, без событий, ошибок, срезов записано.
+
+    Raises:
+        HTTPException: 404 — проход не запускался.
+    """
+    from risk_monitoring.tasks import history_all_state
+
+    state = await history_all_state(x_api_database)
+    if not state:
+        raise HTTPException(status_code=404, detail="Полный проход истории не запускался")
+    return state

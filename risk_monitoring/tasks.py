@@ -636,7 +636,6 @@ def rm_contracts_history_task(self, environment: str, card_ids: List[int] = None
         """Закупки организаций → порции по :data:`HISTORY_PORTION`."""
         from configs.ai_repo import AIRepo
         from configs.http_client_manager import HTTPClientManager
-        from risk_monitoring.contract_analyzer import ContractAnalyzer
 
         async with HTTPClientManager(timeout=180.0) as mgr, AIRepo() as repo:
             ids = [int(i) for i in card_ids or []]
@@ -646,21 +645,192 @@ def rm_contracts_history_task(self, environment: str, card_ids: List[int] = None
                 org = OrgAnalyzer(mgr, environment, repo, push_results=False, use_llm=False,
                                   period_months=period_months)
                 ids += await org.contract_ids([int(i) for i in organisation_ids])
-            ids = list(dict.fromkeys(ids))
-            analyzer = ContractAnalyzer(mgr, environment, repo, push_results=False, use_llm=False,
-                                        analyze_documents=False)
-            out: List[Dict[str, Any]] = []
-            for i in range(0, len(ids), HISTORY_PORTION):
-                out += await analyzer.history(ids[i:i + HISTORY_PORTION], until=until, include_series=include_series)
-            return out
+            return await _history_ids(mgr, repo, environment, ids, until, include_series)
 
     results = asyncio.run(_pulsed(run(), self.name, self.request.id))
-    summary = {"contracts": len(results), "done": sum(1 for r in results if r.get("status") == "done"),
-               "no_events": sum(1 for r in results if r.get("status") == "no_events"),
-               "errors": sum(1 for r in results if r.get("status") in ("error", "not_found")),
-               "snapshots_written": sum(int(r.get("written") or 0) for r in results)}
+    summary = _history_summary(results)
     logger.info(f"История оценки закупок ({environment}): {summary}")
     return {"summary": summary, "results": results}
+
+
+async def _history_ids(mgr: Any, repo: Any, environment: str, ids: List[int], until: Optional[str] = None,
+                       include_series: bool = False) -> List[Dict[str, Any]]:
+    """История оценки закупок порциями по :data:`HISTORY_PORTION` (:meth:`ContractAnalyzer.history`)."""
+    from risk_monitoring.contract_analyzer import ContractAnalyzer
+
+    ids = list(dict.fromkeys(int(i) for i in ids))
+    analyzer = ContractAnalyzer(mgr, environment, repo, push_results=False, use_llm=False, analyze_documents=False)
+    out: List[Dict[str, Any]] = []
+    for i in range(0, len(ids), HISTORY_PORTION):
+        out += await analyzer.history(ids[i:i + HISTORY_PORTION], until=until, include_series=include_series)
+    return out
+
+
+def _history_summary(results: List[Dict[str, Any]]) -> Dict[str, int]:
+    """Итог расчёта истории: закупок, со срезами, без событий, ошибок, срезов записано."""
+    return {"contracts": len(results), "done": sum(1 for r in results if r.get("status") == "done"),
+            "no_events": sum(1 for r in results if r.get("status") == "no_events"),
+            "errors": sum(1 for r in results if r.get("status") in ("error", "not_found")),
+            "snapshots_written": sum(int(r.get("written") or 0) for r in results)}
+
+
+# ---------------------------------------------------------------- история всех закупок и ежедневное обновление
+HISTORY_RUN_KIND = "history_run"   # ai_rm_results: ход полного прохода истории (одна строка на окружение, id 0)
+
+
+def _history_wait(environment: str) -> Optional[int]:
+    """Пауза, если ежедневный прогон не доделан: история — фоновая работа, нагрузка на внешнюю БД ночью не нужна."""
+    from configs import settings
+
+    busy = asyncio.run(_daily_busy(environment))
+    if busy:
+        wait = int(getattr(settings, "DAILY_WAIT_OTHER_DATE_SEC", 600))
+        logger.info(f"История оценки: ежедневный прогон за {busy} не доделан — повтор через {wait} с")
+        return wait
+    return None
+
+
+@celery_app.task(bind=True, name="rm_history_all_task", soft_time_limit=10500, time_limit=10800, max_retries=None)
+def rm_history_all_task(self, environment: str, run_id: str, after_id: int = 0, until: str = None) -> Dict[str, Any]:
+    """Шаг полного прохода истории оценки по всем проанализированным закупкам (``ai_rm_results``, ``contract``).
+
+    Шаг берёт ``RM_HISTORY_ALL_PAGE`` закупок с id больше ``after_id``, считает их историю и ставит следующий шаг.
+    Ход прохода — строка ``ai_rm_results`` (``kind = history_run``, id 0): ``run_id``, ``after_id``, счётчики,
+    статус. Шаг чужого прохода (``run_id`` не совпадает — запущен новый) ничего не делает, поэтому повторный запуск
+    не даёт двух параллельных цепочек. Пока ежедневный прогон не доделан — ждёт.
+
+    Args:
+        environment: Окружение.
+        run_id: Идентификатор прохода.
+        after_id: Последний обработанный id закупки.
+        until: Последняя дата рядов.
+
+    Returns:
+        Dict[str, Any]: Итог шага или ``stale`` / ``done``.
+    """
+    wait = _history_wait(environment)
+    if wait:
+        raise self.retry(countdown=wait)
+    out = asyncio.run(_pulsed(_history_all_step(environment, run_id, after_id, until), self.name, self.request.id))
+    if out.get("status") == "running":
+        rm_history_all_task.apply_async(args=[environment, run_id, out["after_id"], until], queue="risk_monitoring",
+                                        countdown=2)
+    logger.info(f"История оценки, полный проход {run_id}: {out}")
+    return out
+
+
+async def _history_all_step(environment: str, run_id: str, after_id: int, until: Optional[str]) -> Dict[str, Any]:
+    """Тело шага :func:`rm_history_all_task`: страница закупок → история → ход прохода.
+
+    Returns:
+        Dict[str, Any]: ``running`` + ``after_id`` (нужен следующий шаг), ``done`` или ``stale``.
+    """
+    from configs import settings
+    from configs.ai_repo import AIRepo
+    from configs.http_client_manager import HTTPClientManager
+
+    env = environment.lower()
+    async with HTTPClientManager(timeout=180.0) as mgr, AIRepo() as repo:
+        state = ((await repo.get_rm_results(env, HISTORY_RUN_KIND, [0])).get(0) or {}).get("ai_analysis") or {}
+        if state.get("run_id") != run_id or state.get("status") != "running":
+            return {"status": "stale", "run_id": run_id}
+        rows = await repo.list_rm_page(env, "contract", int(after_id), int(settings.RM_HISTORY_ALL_PAGE))
+        if not rows:
+            state.update(status="done", finished_at=_now_iso(), pipeline={"status": "completed"})
+            await repo.save_rm_result(env, HISTORY_RUN_KIND, 0, state, False)
+            return {"status": "done", **state.get("totals", {})}
+        ids = [int(r["external_id"]) for r in rows]
+        try:
+            summary = _history_summary(await _history_ids(mgr, repo, environment, ids, until))
+        except Exception as e:  # noqa: BLE001 — страница пропускается, проход продолжается
+            logger.warning(f"История оценки, страница после {after_id}: {type(e).__name__}: {e}")
+            summary = {"contracts": len(ids), "errors": len(ids)}
+        totals = state.setdefault("totals", {})
+        for k, v in summary.items():
+            totals[k] = int(totals.get(k) or 0) + int(v or 0)
+        state.update(after_id=ids[-1], updated_at=_now_iso())
+        await repo.save_rm_result(env, HISTORY_RUN_KIND, 0, state, False)
+        return {"status": "running", "after_id": ids[-1], "page": summary}
+
+
+def _now_iso() -> str:
+    """Текущий момент (локальное время, как analyzed_at)."""
+    from risk_monitoring import passport
+
+    return passport.now_iso()
+
+
+async def start_history_all(environment: str, until: Optional[str] = None, restart: bool = False) -> Dict[str, Any]:
+    """Запуск полного прохода истории (эндпоинт): идущий проход не перезапускается без ``restart``; ``restart``
+    начинает заново с первой закупки (шаги прежнего прохода останавливаются сами).
+
+    Returns:
+        Dict[str, Any]: Ход прохода (``run_id``, ``status``, ``after_id``, ``totals``) и ``started`` — запущен ли сейчас.
+    """
+    import uuid
+
+    from configs.ai_repo import AIRepo
+
+    env = environment.lower()
+    async with AIRepo() as repo:
+        state = ((await repo.get_rm_results(env, HISTORY_RUN_KIND, [0])).get(0) or {}).get("ai_analysis") or {}
+        if state.get("status") == "running" and not restart:
+            return {**state, "started": False}
+        state = {"run_id": uuid.uuid4().hex[:12], "status": "running", "after_id": 0, "until": until,
+                 "started_at": _now_iso(), "totals": {}, "pipeline": {"status": "running"}}
+        await repo.save_rm_result(env, HISTORY_RUN_KIND, 0, state, False)
+    rm_history_all_task.apply_async(args=[environment, state["run_id"], 0, until], queue="risk_monitoring")
+    return {**state, "started": True}
+
+
+async def history_all_state(environment: str) -> Dict[str, Any]:
+    """Ход полного прохода истории (пусто — не запускался)."""
+    from configs.ai_repo import AIRepo
+
+    async with AIRepo() as repo:
+        return ((await repo.get_rm_results(environment.lower(), HISTORY_RUN_KIND, [0])).get(0) or {}).get(
+            "ai_analysis") or {}
+
+
+@celery_app.task(bind=True, name="rm_history_refresh_task", soft_time_limit=10500, time_limit=10800, max_retries=None)
+def rm_history_refresh_task(self, environment: str = None, hours: int = None) -> Dict[str, Any]:
+    """Ежедневное обновление истории: закупки, результат которых сохранён за последние ``hours`` часов.
+
+    Новые документы — и опоздавшие, с датой события в прошлом, — меняют ряд закупки задним числом; обычный анализ
+    пишет только срез текущего состояния. Задача пересобирает ряд таких закупок. Без модели; ждёт, пока ежедневный
+    прогон не доделан.
+
+    Args:
+        environment: Окружение (по умолчанию ``DAILY_ENVIRONMENT``).
+        hours: Окно (по умолчанию ``RM_HISTORY_REFRESH_LOOKBACK_HOURS``).
+
+    Returns:
+        Dict[str, Any]: Итог (``contracts``, ``done``, ``snapshots_written`` …).
+    """
+    from configs import settings
+
+    if not getattr(settings, "RM_HISTORY_REFRESH_ENABLED", False):
+        return {"skipped": "RM_HISTORY_REFRESH_ENABLED = False"}
+    environment = environment or settings.DAILY_ENVIRONMENT
+    wait = _history_wait(environment)
+    if wait:
+        raise self.retry(countdown=wait)
+    hours = int(hours or settings.RM_HISTORY_REFRESH_LOOKBACK_HOURS)
+
+    async def run() -> Dict[str, Any]:
+        """Недавно пересчитанные закупки → история."""
+        from configs.ai_repo import AIRepo
+        from configs.http_client_manager import HTTPClientManager
+
+        async with HTTPClientManager(timeout=180.0) as mgr, AIRepo() as repo:
+            ids = await repo.recent_result_ids(environment.lower(), "contract", hours)
+            if not ids:
+                return {"contracts": 0}
+            return _history_summary(await _history_ids(mgr, repo, environment, ids))
+
+    out = asyncio.run(_pulsed(run(), self.name, self.request.id))
+    logger.info(f"История оценки, обновление за {hours} ч ({environment}): {out}")
+    return out
 
 
 @celery_app.task(bind=True, name="rm_decisions_task", soft_time_limit=600, time_limit=660)

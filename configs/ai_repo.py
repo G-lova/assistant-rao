@@ -535,6 +535,19 @@ class AIRepo:
             logger.warning(f"Ряд срезов {kind} {external_id} не записан: {type(e).__name__}: {e}")
             return 0
 
+    async def recent_result_ids(self, env: str, kind: str, hours: int) -> List[int]:
+        """Объекты, результат которых сохранён у нас (``ai_rm_results``) за последние ``hours`` часов: анализ,
+        пересчёт затухания или решений. Закупка, пропущенная как «входные данные не изменились», не сохраняется.
+
+        Returns:
+            List[int]: id во внешней БД по возрастанию.
+        """
+        rows = await self.pool.fetch(
+            "SELECT external_id FROM ai_rm_results WHERE env = $1 AND kind = $2 "
+            "AND analyzed_at > NOW() - make_interval(hours => $3::int) ORDER BY external_id",
+            env, kind, int(hours))
+        return [int(r["external_id"]) for r in rows]
+
     async def rm_snapshots(self, env: str, kind: str, external_id: int, since: Optional[str] = None,
                            until: Optional[str] = None) -> List[Dict[str, Any]]:
         """Срезы объекта по дате состояния (старые первыми); при нескольких срезах на одну дату — все по порядку записи.

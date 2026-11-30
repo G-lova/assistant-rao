@@ -228,6 +228,13 @@ S0 — один запрос по дате: `daily_xml.sql` (сведения о
 `source = history` и заменяет прежний ряд закупки. Что осталось текущим — в `approximations` среза
 (значения правил, решения аналитиков, файлы без XML, карточка, если датировать её нечем).
 
+**Все закупки.** `POST /risk-monitoring/contracts/history/all` `{"until": null, "restart": false}` — фоновый проход по
+всем закупкам с результатом в `ai_rm_results`, страницами по `RM_HISTORY_ALL_PAGE` (200); ход — в
+`GET /risk-monitoring/contracts/history/all`. Повторный вызов идущий проход не перезапускает (`restart` — заново).
+**Ежедневно** (`rm_history_refresh_task`, `RM_HISTORY_REFRESH_HOUR`) пересобираются ряды закупок, результат которых
+сохранён за последние `RM_HISTORY_REFRESH_LOOKBACK_HOURS` часов: новые и опоздавшие документы меняют ряд задним
+числом. Обе задачи ждут, пока ежедневный прогон не доделан.
+
 ## Результаты во внутренней БД (`ai_rm_results`)
 
 Итоговый `ai_analysis` каждого файла и XML сохраняется и у нас (миграция `009_rm_results.sql`,
