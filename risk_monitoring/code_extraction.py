@@ -36,6 +36,7 @@ NAME_TAGS = ("fullname", "shortname", "firmname", "organizationname", "orgname",
 REG_NUM_RE = r"\d{19,25}"   # реестровый номер контракта (19 цифр) или закупки (19); не regNum заказчика
 STAGE_TAGS = ("stagename", "stagenumber")          # начало раздела этапов исполнения
 STAGE_DATE_TAGS = ("startdate", "enddate")          # сроки этапов повторяют теги сроков контракта
+PERSON_TAGS = ("lastname", "firstname", "middlename")
 NAME_WINDOW = 6   # строк до и после строки с ИНН, где ищется наименование организации
 MAX_ORGS = 20
 
@@ -154,6 +155,10 @@ def _organizations(pairs: List[tuple]) -> List[Dict[str, Any]]:
         if tag != "inn" or not re.fullmatch(r"\d{10}|\d{12}", value) or value in seen:
             continue
         if not rx.inn_valid(value):
+            continue
+        if any(pairs[j][0] in PERSON_TAGS for j in range(max(0, i - 4), i)):
+            # ИНН сразу после ФИО — физлицо (руководитель, контактное лицо в informationPersonInfo), не сторона
+            seen.add(value)
             continue
         seen.add(value)
         lo, hi = max(0, i - NAME_WINDOW), min(len(pairs), i + NAME_WINDOW + 1)
