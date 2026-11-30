@@ -102,6 +102,15 @@ def dataset_on(dataset: Dict[str, Any], all_groups: set, groups_on: set) -> Tupl
     return ds, removed
 
 
+def _filled(v: Any) -> bool:
+    """В разделе карточки есть хоть одно значение (пустые словари, списки, строки и ``None`` — нет)."""
+    if isinstance(v, dict):
+        return any(_filled(x) for x in v.values())
+    if isinstance(v, (list, tuple)):
+        return any(_filled(x) for x in v)
+    return v not in (None, "")
+
+
 def _superseded_on(f: Dict[str, Any], xml_ids_on: set) -> Any:
     """``superseded_by`` файла на дату: замена действует, если XML новой редакции уже был."""
     sup = f.get("superseded_by")
@@ -115,6 +124,12 @@ def _superseded_on(f: Dict[str, Any], xml_ids_on: set) -> Any:
         return sup if int(xml_id) in xml_ids_on else None
     except (TypeError, ValueError):
         return sup
+
+
+def _group_missing(section: str, all_groups: set) -> bool:
+    """У закупки нет ни одного XML группы, которая порождает раздел карточки (датировать раздел нечем)."""
+    need = {"contract_details": "contract", "protocol": "protocol", "procedure": "execution"}[section]
+    return need not in all_groups
 
 
 def inputs_on(item: Dict[str, Any], on: date, checks: Sequence[Dict[str, Any]] = ()) -> Dict[str, Any]:
@@ -152,7 +167,9 @@ def inputs_on(item: Dict[str, Any], on: date, checks: Sequence[Dict[str, Any]] =
     approx = ["rule_values_current", "analyst_decisions_current", "rule_checks_from_current", "benchmark_skipped"]
     if undated:
         approx.append(f"undated_files:{undated}")
-    if not removed and any(s in ds for s in ("contract_details", "protocol", "procedure")):
+    # разделы, которые датировать нечем (нет XML их группы), но в карточке они заполнены — сведения текущие;
+    # пустые разделы (закупка ещё на стадии извещения) пометки не дают
+    if any(_filled(ds_on.get(k)) and _group_missing(k, all_groups) for k in ("contract_details", "protocol", "procedure")):
         approx.append("dataset_current")
     return {"card": card, "files": files, "xmls": kept, "values": item.get("values"),
             "checks": [c for c in checks if (_day(c.get("date")) or date.max) <= on],

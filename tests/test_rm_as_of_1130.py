@@ -69,6 +69,13 @@ class InputsOnTest(unittest.TestCase):
         self.assertIn("supplier", inp["card"]["dataset"])
         self.assertIn("dataset_current", inp["approximations"])
 
+    def test_empty_sections_not_flagged(self):
+        """Закупка на стадии извещения: пустые разделы контракта и протокола — не «сведения текущие»."""
+        card = dict(CARD, dataset=json.dumps({"izvejenie": DATASET["izvejenie"], "protocol": {"app_count": None},
+                                              "contract_details": {}, "procedure": {"term_code": None}}))
+        inp = as_of.inputs_on({"card": card, "files": [], "xmls": [XMLS[0]], "values": None}, date(2024, 11, 20))
+        self.assertNotIn("dataset_current", inp["approximations"])
+
     def test_dates_and_checks(self):
         """Даты событий без повторов, по возрастанию, с границей; проверки — по дате решения."""
         self.assertEqual(as_of.xml_dates(XMLS, date(2024, 12, 31)),
