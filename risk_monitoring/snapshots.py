@@ -93,6 +93,16 @@ def _risk_weights(ai: Dict[str, Any]) -> Dict[str, float]:
     return dict(sorted(out.items()))
 
 
+def _risk_details(ai: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Риски закупки (без составных): код, уровень, уверенность, источники — как ``ai_analysis.risks[*]``."""
+    out = []
+    for r in ai.get("risks") or []:
+        if isinstance(r, dict) and r.get("rule_id"):
+            out.append({"rule_id": r["rule_id"], "level": r.get("level"), "confidence": r.get("confidence"),
+                        "sources": r.get("sources")})
+    return out
+
+
 def contract_snapshot(ai: Dict[str, Any], today: Optional[date] = None) -> Optional[Dict[str, Any]]:
     """Срез закупки из её ``ai_analysis``.
 
@@ -127,6 +137,8 @@ def contract_snapshot(ai: Dict[str, Any], today: Optional[date] = None) -> Optio
         "risk_codes": _risk_codes(ai),
         # сила каждого риска в балле: уровень × уверенность × затухание — для сверки ряда с текущим результатом
         "risk_weights": _risk_weights(ai),
+        # риски в объёме строки customer_contracts.sql — для аналитики организации на дату (org_history)
+        "risks": _risk_details(ai),
         "last_event_date": last_event,
         "events": len(events),
         "analyzed_at": ai.get("analyzed_at"),

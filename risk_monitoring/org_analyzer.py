@@ -282,6 +282,141 @@ class OrgAnalyzer:
                 logger.warning(f"Результат организации {cid} не сохранён: {type(e).__name__}: {e}")
         return result
 
+    # ------------------------------------------------------------------ аналитика на даты (этап 4, 30.11.2026)
+    async def history(self, org_ids: List[int], since: Optional[str] = None, until: Optional[str] = None,
+                      save: bool = True, include_series: bool = False) -> List[Dict[str, Any]]:
+        """Профиль организации на конец каждого месяца ``[since, until]`` — ряд срезов (:mod:`org_history`).
+
+        На каждую дату — закупки, опубликованные в окне периода аналитики до неё, с баллом, зоной и рисками из ряда
+        «история на даты» закупок и признаками контракта по стадии на эту дату. Без модели, без резюме. Результат
+        организации во внешней БД и у нас не меняется: ряд пишется в ``rm_snapshots`` (``kind = organisation``,
+        ``source = history``) и заменяет прежний ряд. Ряд закупок нужно посчитать раньше
+        (``contracts/history``): закупка без среза на дату считается не оценённой.
+
+        Args:
+            org_ids: id организаций (любая строка группы).
+            since: Первая дата ряда ``ГГГГ-ММ-ДД`` (по умолчанию — ``until`` минус период аналитики).
+            until: Последняя дата ряда (по умолчанию — сегодня).
+            save: Записать ряд.
+            include_series: Вернуть ряд в ответе.
+
+        Returns:
+            List[Dict[str, Any]]: По организации: ``organisation_id``, ``canonical_id``, ``status``, ``dates``,
+            ``written``, ``first`` и ``last`` (дата, Псвод, балл, зона), ``series`` по запросу.
+        """
+        from risk_monitoring import org_history as oh
+        from risk_monitoring import snapshots
+
+        ids = list(dict.fromkeys(int(i) for i in org_ids))
+        until_d = date.fromisoformat(until) if until else date.today()
+        since_d = date.fromisoformat(since) if since else oh.window_start(until_d, self.period_months)
+        dates = oh.month_ends(since_d, until_d)
+        first_window = oh.window_start(dates[0], self.period_months).isoformat()
+        progress.subject(f"История организаций ({len(ids)})")
+        rows, targets, result_for = await self._resolve(ids)
+        async with progress.step(f"чтение закупок с {first_window}") as st:
+            cust_ids = sorted({int(g["id"]) for t in targets.values() for g in t["customer_rows"]})
+            customer_contracts = await self._query("customer_contracts.sql", head=[first_window], ids=cust_ids) \
+                if "customer" in self.roles and cust_ids else []
+            sup_inns = sorted({t["inn"] for t in targets.values()})
+            supplier_contracts = await self._query("supplier_contracts.sql", head=[first_window], inns=sup_inns) \
+                if "supplier" in self.roles and sup_inns else []
+            black_inns = sorted({str(c.get("supplier_inn")).strip() for c in customer_contracts if c.get("supplier_inn")}
+                                | set(sup_inns))
+            black = await self._safe_query("black_list.sql", inns=black_inns) if black_inns else []
+            rnp = await self._safe_query("rnp_entries.sql", inns=sup_inns) if sup_inns and "supplier" in self.roles else []
+            nums = sorted({str(c["number"]) for c in customer_contracts if c.get("number")})
+            rows_c = await self._safe_query("complaints_by_inn.sql", head=[first_window], inns=sup_inns, inns2=sup_inns,
+                                            nums=nums) if sup_inns else []
+            numbers = sorted({str(r["complaint_number"]) for r in rows_c if r.get("complaint_number")})
+            complaint_rows = rows_c + (await self._safe_query("complaints_by_number.sql", nums=numbers) if numbers else [])
+            check_since = (date.today() - timedelta(days=settings.CHECK_LOOKBACK_DAYS)).isoformat()
+            checks = control_checks.normalize(await self._safe_query("checks_recent.sql", [check_since])) \
+                if "customer" in self.roles else []
+            st["detail"] = f"как заказчик {len(customer_contracts)}, как поставщик {len(supplier_contracts)}"
+        card_ids = sorted({int(c["id"]) for c in customer_contracts + supplier_contracts if c.get("id") is not None})
+        series: Dict[int, List[Dict[str, Any]]] = {cid: [] for cid in targets}
+        for d in dates:
+            snaps = await self.repo.snapshots_at(self.env, "contract", d.isoformat(), card_ids, source="history") \
+                if self.repo is not None and card_ids else {}
+            for cid, t in targets.items():
+                snap = self._history_point(t, d, customer_contracts, supplier_contracts, black, rnp, complaint_rows,
+                                           checks, snaps)
+                if snap is not None:
+                    series[cid].append(snap)
+        out = []
+        for oid in ids:
+            if oid not in rows:
+                out.append({"organisation_id": oid, "status": "not_found"})
+                continue
+            if oid not in result_for:
+                out.append({"organisation_id": oid, "status": "skipped", "reason": "no_inn"})
+                continue
+            cid = result_for[oid]
+            ser = series.get(cid) or []
+            written = 0
+            if save and ser and self.repo is not None and hasattr(self.repo, "replace_history_snapshots"):
+                written = await self.repo.replace_history_snapshots(self.env, "organisation", cid, ser,
+                                                                    float(settings.RM_SNAPSHOT_MIN_SCORE_DELTA))
+            brief = lambda s: {"as_of": s["as_of"], "quality_index": (s.get("customer") or {}).get("quality_index"),  # noqa: E731
+                               "score": s.get("score"), "zone": s.get("zone")}
+            res = {"organisation_id": oid, "canonical_id": cid, "status": "done" if ser else "no_data",
+                   "dates": len(dates), "written": written,
+                   "first": brief(ser[0]) if ser else None, "last": brief(ser[-1]) if ser else None}
+            if include_series:
+                res["series"] = [{**brief(s), "contracts": s.get("contracts"), "supplier": s.get("supplier"),
+                                  "approximations": s.get("approximations")} for s in ser]
+            out.append(res)
+        return out
+
+    def _history_point(self, t: Dict[str, Any], d: date, customer_contracts: List[Dict[str, Any]],
+                       supplier_contracts: List[Dict[str, Any]], black: List[Dict[str, Any]],
+                       rnp: List[Dict[str, Any]], complaint_rows: List[Dict[str, Any]],
+                       checks: List[Dict[str, Any]], snaps: Dict[int, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Срез одной организации на дату ``d`` (:meth:`history`)."""
+        from risk_monitoring import org_history as oh
+        from risk_monitoring import snapshots
+
+        ai: Dict[str, Any] = {"analyzed_at": d.isoformat(), "pipeline": {"status": "completed",
+                                                                          "schema_version": org_profile.SCHEMA_VERSION},
+                              "period": {"since": oh.window_start(d, self.period_months).isoformat(),
+                                         "months": self.period_months}}
+        counts: Dict[str, Any] = {}
+        if "customer" in self.roles:
+            ids = {int(g["id"]) for g in t["customer_rows"]}
+            mine = [c for c in customer_contracts if c.get("organisation_id") is not None and int(c["organisation_id"]) in ids]
+            rows_d, cnt = oh.rows_on(mine, snaps, d, self.period_months)
+            if rows_d:
+                numbers = [c.get("number") for c in rows_d]
+                ai["customer"] = org_profile.customer_section(
+                    rows_d, black, settings, None,
+                    complaint_items=oh.complaints_on(org_profile.complaints(complaint_rows, t["inn"], "customer",
+                                                                           numbers), d),
+                    check_metrics=control_checks.customer_metrics(
+                        [c for c in checks if str(c.get("date") or "9999")[:10] <= d.isoformat()], t["inn"], numbers))
+                counts["customer"] = cnt
+        if "supplier" in self.roles:
+            mine = [c for c in supplier_contracts if str(c.get("supplier_inn") or "").strip() == t["inn"]]
+            rows_d, cnt = oh.rows_on(mine, snaps, d, self.period_months)
+            rows_d = [r for r in rows_d if str(r.get("supplier_inn") or "").strip() == t["inn"]]  # до контракта — не его
+            sup_black = [b for b in black if str(b.get("inn") or "").strip() == t["inn"]]
+            sup_rnp = [e for e in rnp if str(e.get("inn") or "").strip() == t["inn"]
+                       and str(e.get("published_at") or "9999")[:10] <= d.isoformat()]
+            filed = oh.complaints_on(org_profile.complaints(complaint_rows, t["inn"], "supplier"), d)
+            if rows_d or sup_rnp or filed:
+                ai["supplier"] = org_profile.supplier_section(rows_d, sup_black, t["inn"], settings, None, today=d,
+                                                              rnp=sup_rnp, complaint_items=filed)
+                counts["supplier"] = {**cnt, "contracts": len(rows_d)}
+        snap = snapshots.organisation_snapshot(ai)
+        if snap is None:
+            return None
+        undated = sum(c.get("undated", 0) for c in counts.values())
+        approx = ["penalties_and_changes_current", "checks_window_current"]
+        if undated:
+            approx.append(f"contracts_without_history:{undated}")
+        snap.update(as_of=d.isoformat(), source="history", contracts=counts, approximations=approx)
+        return snap
+
     async def _push(self, cid: int, ai: Dict[str, Any]) -> None:
         """Запись «прочитать → слить секции → записать»: секция другой роли, посчитанная раньше, не теряется."""
         from risk_monitoring import risk_monitoring_api

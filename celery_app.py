@@ -141,6 +141,7 @@ celery_app.conf.update(
         'rm_snapshots_seed_task': {'queue': 'risk_monitoring'},  # срезы оценки на дату (30.11.2026)
         'rm_contracts_history_task': {'queue': 'risk_monitoring'},  # история оценки на даты (30.11.2026)
         'rm_history_all_task': {'queue': 'risk_monitoring'},
+        'rm_orgs_history_task': {'queue': 'risk_monitoring'},  # аналитика организаций на даты (30.11.2026)
         'rm_history_refresh_task': {'queue': 'risk_monitoring'},
         'rm_rules_recalc_task': {'queue': 'risk_monitoring'},  # пересборка после пересчёта правил портала
         'rm_typal_clauses_task': {'queue': 'risk_monitoring'},

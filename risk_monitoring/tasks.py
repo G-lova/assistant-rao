@@ -653,6 +653,63 @@ def rm_contracts_history_task(self, environment: str, card_ids: List[int] = None
     return {"summary": summary, "results": results}
 
 
+@celery_app.task(bind=True, name="rm_orgs_history_task", soft_time_limit=10500, time_limit=10800)
+def rm_orgs_history_task(self, environment: str, organisation_ids: List[int], period_months: int = None,
+                         since: str = None, until: str = None, include_series: bool = False,
+                         with_contracts: bool = True) -> Dict[str, Any]:
+    """Аналитика организаций на конец каждого месяца (этап 4, :meth:`OrgAnalyzer.history`).
+
+    Сначала (``with_contracts``) — история закупок организаций, опубликованных с начала окна первой даты: профиль на
+    дату берёт балл и риски закупок из их ряда. Без модели; результаты во внешней БД и у нас не меняются — ряды
+    пишутся в ``rm_snapshots`` (``source = history``).
+
+    Args:
+        environment: Окружение.
+        organisation_ids: id организаций.
+        period_months: Период аналитики, месяцев (по умолчанию ``ORG_PERIOD_MONTHS``).
+        since: Первая дата ряда ``ГГГГ-ММ-ДД`` (по умолчанию — ``until`` минус период).
+        until: Последняя дата ряда (по умолчанию — сегодня).
+        include_series: Вернуть ряды в ответе.
+        with_contracts: Сначала пересчитать историю закупок организаций.
+
+    Returns:
+        Dict[str, Any]: ``contracts`` (итог истории закупок), ``results`` по организациям.
+    """
+
+    async def run() -> Dict[str, Any]:
+        """История закупок организаций, затем профили на даты."""
+        import math
+        from datetime import date
+
+        from configs import settings
+        from configs.ai_repo import AIRepo
+        from configs.http_client_manager import HTTPClientManager
+        from risk_monitoring import org_history as oh
+        from risk_monitoring.org_analyzer import OrgAnalyzer
+
+        months = int(period_months or settings.ORG_PERIOD_MONTHS)
+        until_d = date.fromisoformat(until) if until else date.today()
+        since_d = date.fromisoformat(since) if since else oh.window_start(until_d, months)
+        first_window = oh.window_start(oh.month_ends(since_d, until_d)[0], months)
+        out: Dict[str, Any] = {}
+        async with HTTPClientManager(timeout=180.0) as mgr, AIRepo() as repo:
+            if with_contracts:
+                # закупки с начала окна первой даты: период для выборки — от него до сегодня
+                span = max(months, math.ceil((date.today() - first_window).days / 30.44))
+                ids = await OrgAnalyzer(mgr, environment, repo, push_results=False, use_llm=False,
+                                        period_months=span).contract_ids([int(i) for i in organisation_ids])
+                out["contracts"] = _history_summary(await _history_ids(mgr, repo, environment, ids, until))
+            oa = OrgAnalyzer(mgr, environment, repo, push_results=False, use_llm=False, period_months=months)
+            out["results"] = await oa.history([int(i) for i in organisation_ids], since_d.isoformat(),
+                                              until_d.isoformat(), include_series=include_series)
+        return out
+
+    out = asyncio.run(_pulsed(run(), self.name, self.request.id))
+    logger.info(f"История организаций ({environment}): {out.get('contracts')}, организаций "
+                f"{len(out.get('results') or [])}")
+    return out
+
+
 async def _history_ids(mgr: Any, repo: Any, environment: str, ids: List[int], until: Optional[str] = None,
                        include_series: bool = False) -> List[Dict[str, Any]]:
     """История оценки закупок порциями по :data:`HISTORY_PORTION` (:meth:`ContractAnalyzer.history`)."""

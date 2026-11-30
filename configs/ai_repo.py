@@ -565,6 +565,39 @@ class AIRepo:
                 out.append(int(r["external_id"]))
         return out
 
+    async def snapshots_at(self, env: str, kind: str, on: str, external_ids: Optional[Sequence[int]] = None,
+                           source: Optional[str] = None) -> Dict[int, Dict[str, Any]]:
+        """Состояние объектов на конец дня ``on``: последний срез с датой состояния не позже ``on`` (при равной
+        дате — записанный последним).
+
+        Args:
+            env: Окружение.
+            kind: ``contract`` / ``organisation``.
+            on: Дата ``ГГГГ-ММ-ДД``.
+            external_ids: Только эти объекты (по умолчанию — все).
+            source: Только срезы этого источника (``history`` — ряд «на даты»).
+
+        Returns:
+            Dict[int, Dict[str, Any]]: ``id → срез``; таблицы нет — пусто.
+        """
+        from datetime import date as _date
+
+        ids = sorted({int(i) for i in external_ids if i is not None}) if external_ids is not None else None
+        if ids is not None and not ids:
+            return {}
+        try:
+            rows = await self.pool.fetch(
+                "SELECT DISTINCT ON (external_id) external_id, data FROM rm_snapshots "
+                "WHERE env = $1 AND kind = $2 AND as_of <= $3::date "
+                "AND ($4::bigint[] IS NULL OR external_id = ANY($4::bigint[])) AND ($5::text IS NULL OR source = $5) "
+                "ORDER BY external_id, as_of DESC, recorded_at DESC, id DESC",
+                env, kind, _date.fromisoformat(str(on)[:10]), ids, source)
+        except Exception as e:  # noqa: BLE001
+            if not _undefined_table(e):
+                raise
+            return {}
+        return {int(r["external_id"]): _load(r["data"]) for r in rows}
+
     async def rm_snapshots(self, env: str, kind: str, external_id: int, since: Optional[str] = None,
                            until: Optional[str] = None) -> List[Dict[str, Any]]:
         """Срезы объекта по дате состояния (старые первыми); при нескольких срезах на одну дату — все по порядку записи.

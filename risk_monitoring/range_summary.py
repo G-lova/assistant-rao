@@ -1,0 +1,144 @@
+"""Сводка за произвольный период по срезам оценки (этап 3 «анализа на дату», 30.11.2026).
+
+Сводки дня, недели и месяца собираются из ежедневных прогонов (``daily``, ``period_summary``): за период, который
+не совпадает с ними, сводки нет. Срезы (``rm_snapshots``) дают состояние каждой закупки на любую дату, поэтому
+сводка за период ``[since, until]`` — это разница состояний:
+
+* **на начало** — состояние на конец дня перед ``since``, **на конец** — на конец дня ``until``;
+* состояние закупки на дату — ряд «история на даты» (``source = history``), если он посчитан, иначе последний
+  живой срез;
+* **изменения** — вошли в красную зону и вышли из неё, новые в мониторинге (на начало состояния не было), рост и
+  снижение балла, коды рисков, появившиеся и снятые за период.
+
+Только код и внутренняя БД; внешняя система не меняется. Чистые функции; данные готовит эндпоинт
+``GET /risk-monitoring/summary/range``.
+"""
+from collections import Counter
+from datetime import date, timedelta
+from typing import Any, Dict, List, Optional
+
+from risk_monitoring import risk_catalog
+
+SCHEMA_VERSION = "rm-range-1"
+ZONES = ("green", "yellow", "red")
+ZONE_NAMES = {"green": "зелёная", "yellow": "жёлтая", "red": "красная"}
+
+
+def day_before(d: str) -> str:
+    """Дата накануне ``ГГГГ-ММ-ДД``."""
+    return (date.fromisoformat(d) - timedelta(days=1)).isoformat()
+
+
+def merge_states(history: Dict[int, Dict[str, Any]], any_source: Dict[int, Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
+    """Состояние на дату: ряд «история на даты», где он есть, иначе любой последний срез."""
+    out = dict(any_source)
+    out.update(history)
+    return out
+
+
+def _zones(states: Dict[int, Dict[str, Any]]) -> Dict[str, int]:
+    """Число закупок по зонам."""
+    c = Counter(s.get("zone") for s in states.values())
+    return {z: c.get(z, 0) for z in ZONES}
+
+
+def _score(s: Optional[Dict[str, Any]]) -> Optional[float]:
+    """Балл среза."""
+    try:
+        return None if not s or s.get("score") is None else float(s["score"])
+    except (TypeError, ValueError):
+        return None
+
+
+def build(start: Dict[int, Dict[str, Any]], end: Dict[int, Dict[str, Any]], since: str, until: str,
+          cards: Optional[Dict[int, Dict[str, Any]]] = None, top: int = 10, min_delta: float = 5.0) -> Dict[str, Any]:
+    """Сводка за период из состояний на начало и на конец.
+
+    Args:
+        start: Состояние закупок на конец дня перед ``since`` (``id → срез``).
+        end: Состояние на конец дня ``until``.
+        since: Начало периода ``ГГГГ-ММ-ДД``.
+        until: Конец периода.
+        cards: Реквизиты закупок для списков (``number``, ``customer_name``, ``subject``).
+        top: Сколько закупок в списках.
+        min_delta: Рост или снижение балла не меньше стольких пунктов — в списки изменений.
+
+    Returns:
+        Dict[str, Any]: ``period``, ``contracts`` (на начало, на конец, новые, изменились), ``zones`` (на начало и
+        на конец), ``to_red``, ``from_red``, ``score_up``, ``score_down``, ``new_risks``, ``closed_risks`` (по кодам),
+        ``facts``, ``resume``.
+    """
+    cards = cards or {}
+
+    def item(cid: int, **extra: Any) -> Dict[str, Any]:
+        """Строка списка закупок."""
+        c = cards.get(cid) or {}
+        return {"card_id": cid, "number": c.get("number"), "customer": c.get("customer_name"),
+                "subject": c.get("subject"), **extra}
+
+    changed, new, to_red, from_red, up, down = [], [], [], [], [], []
+    new_codes, closed_codes = Counter(), Counter()
+    for cid, e in end.items():
+        s = start.get(cid)
+        if s is None:
+            new.append(cid)
+        if s is not None and e.get("as_of") == s.get("as_of") and e.get("score") == s.get("score"):
+            continue
+        if s is not None:
+            changed.append(cid)
+        was, now = (s or {}).get("zone"), e.get("zone")
+        if now == "red" and was != "red":
+            to_red.append(item(cid, score_from=_score(s), score_to=_score(e), was=was, new=s is None))
+        if was == "red" and now != "red":
+            from_red.append(item(cid, score_from=_score(s), score_to=_score(e), now=now))
+        a, b = _score(s), _score(e)
+        if a is not None and b is not None and abs(b - a) >= min_delta:
+            (up if b > a else down).append(item(cid, score_from=a, score_to=b, delta=round(b - a, 1)))
+        old_set, new_set = set((s or {}).get("risk_codes") or []), set(e.get("risk_codes") or [])
+        new_codes.update(new_set - old_set)
+        closed_codes.update(old_set - new_set)
+    up.sort(key=lambda x: -x["delta"])
+    down.sort(key=lambda x: x["delta"])
+    to_red.sort(key=lambda x: -(x["score_to"] or 0))
+
+    def codes(c: Counter) -> List[Dict[str, Any]]:
+        """Коды рисков с числом закупок, по убыванию."""
+        return [{"rule_id": k, "title": risk_catalog.title(k), "contracts": n} for k, n in c.most_common(top)]
+
+    out = {
+        "schema_version": SCHEMA_VERSION,
+        "period": {"since": since, "until": until, "start_state_on": day_before(since)},
+        "contracts": {"start": len(start), "end": len(end), "new": len(new), "changed": len(changed)},
+        "zones": {"start": _zones(start), "end": _zones(end)},
+        "to_red": {"total": len(to_red), "items": to_red[:top]},
+        "from_red": {"total": len(from_red), "items": from_red[:top]},
+        "score_up": {"total": len(up), "items": up[:top]},
+        "score_down": {"total": len(down), "items": down[:top]},
+        "new_risks": codes(new_codes),
+        "closed_risks": codes(closed_codes),
+    }
+    out["facts"] = facts(out)
+    out["resume"] = " ".join(out["facts"])
+    return out
+
+
+def _n(x: int) -> str:
+    """Число с пробелами-разделителями тысяч."""
+    return f"{x:,}".replace(",", " ")
+
+
+def facts(s: Dict[str, Any]) -> List[str]:
+    """Факты сводки готовыми фразами (они же — шаблонное резюме)."""
+    p, c, z = s["period"], s["contracts"], s["zones"]
+    d1 = date.fromisoformat(p["since"]).strftime("%d.%m.%Y")
+    d2 = date.fromisoformat(p["until"]).strftime("%d.%m.%Y")
+    out = [f"За период {d1}–{d2}: закупок с оценкой на начало {_n(c['start'])}, на конец {_n(c['end'])}; "
+           f"новых {_n(c['new'])}, оценка изменилась у {_n(c['changed'])}."]
+    out.append(f"В красной зоне: на начало {_n(z['start']['red'])}, на конец {_n(z['end']['red'])}; "
+               f"вошли в красную зону {_n(s['to_red']['total'])}, вышли из неё {_n(s['from_red']['total'])}.")
+    if s["score_up"]["total"] or s["score_down"]["total"]:
+        out.append(f"Балл вырос у {_n(s['score_up']['total'])} закупок, снизился у {_n(s['score_down']['total'])}.")
+    if s["new_risks"]:
+        out.append("Чаще всего появлялись риски: " + "; ".join(
+            f"{r['title'] or r['rule_id']} — {_n(r['contracts'])}" for r in s["new_risks"][:3]) + ".")
+    return out

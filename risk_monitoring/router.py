@@ -20,6 +20,8 @@
   ``POST /risk-monitoring/contracts/history/all`` — то же по всем проанализированным закупкам (фоном, страницами),
   ``GET /risk-monitoring/contracts/history/all`` — ход прохода;
 * ``POST /risk-monitoring/rules/recalc`` — разовая пересборка закупок, чьи правила портала расходятся с результатом;
+* ``POST /risk-monitoring/organisations/history`` — аналитика организаций на конец каждого месяца (ряд срезов);
+* ``GET /risk-monitoring/summary/range?since=&until=`` — сводка за произвольный период по срезам оценки;
 * статус задачи — существующий ``GET /task/{task_id}``.
 
 Окружение внешней системы — заголовок ``X-API-Database`` (как в остальных эндпоинтах).
@@ -890,3 +892,112 @@ async def rules_recalc(req: RulesRecalcRequest, x_api_database: str = Header(def
     task = rm_rules_recalc_task.apply_async(args=[x_api_database], kwargs={"portion": req.portion, "manual": True},
                                             queue="risk_monitoring")
     return {"task_id": task.id, "status": "queued"}
+
+
+class OrgHistoryRequest(BaseModel):
+    """Аналитика организаций на даты.
+
+    Attributes:
+        ids: id организаций.
+        period_months: Период аналитики, месяцев (по умолчанию 12).
+        since: Первая дата ряда ``ГГГГ-ММ-ДД`` (по умолчанию — ``until`` минус период).
+        until: Последняя дата ряда (по умолчанию — сегодня).
+        include_series: Вернуть ряды в результате задачи.
+        with_contracts: Сначала пересчитать историю закупок организаций (по умолчанию да).
+    """
+
+    ids: List[int]
+    period_months: Optional[int] = Field(default=None, ge=1, le=60)
+    since: Optional[str] = None
+    until: Optional[str] = None
+    include_series: bool = False
+    with_contracts: bool = True
+
+
+def _check_dates(*values: Optional[str]) -> None:
+    """400, если дата не ``ГГГГ-ММ-ДД``."""
+    from datetime import date
+
+    for v in values:
+        if v:
+            try:
+                date.fromisoformat(v)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Дата — ГГГГ-ММ-ДД")
+
+
+@router.post("/organisations/history", status_code=status.HTTP_202_ACCEPTED)
+@router.post("/organizations/history", status_code=status.HTTP_202_ACCEPTED, include_in_schema=False)
+async def organisations_history(req: OrgHistoryRequest,
+                                x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Ставит в очередь аналитику организаций на конец каждого месяца (этап 4 «анализа на дату»).
+
+    Профиль на дату — закупки, опубликованные в окне периода до неё, с баллом и рисками из ряда «история на даты»
+    закупок (сначала он пересчитывается, ``with_contracts``) и признаками контракта по стадии на эту дату. Без
+    модели. Результат организаций во внешней БД и у нас не меняется; ряд —
+    ``GET /risk-monitoring/snapshots/organisation/{id}`` (``source = history``).
+
+    Raises:
+        HTTPException: 400 — нет id, слишком много id, неверная дата.
+    """
+    from risk_monitoring.tasks import rm_orgs_history_task
+
+    if not req.ids or len(req.ids) > MAX_IDS:
+        raise HTTPException(status_code=400, detail=f"Нужно от 1 до {MAX_IDS} id")
+    _check_dates(req.since, req.until)
+    task = rm_orgs_history_task.apply_async(
+        args=[x_api_database, req.ids],
+        kwargs={"period_months": req.period_months, "since": req.since, "until": req.until,
+                "include_series": req.include_series, "with_contracts": req.with_contracts},
+        queue="risk_monitoring")
+    return {"task_id": task.id, "status": "queued", "organisations": len(req.ids)}
+
+
+@router.get("/summary/range")
+async def summary_range(since: str, until: str, organisation_id: Optional[int] = None,
+                        x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Сводка за произвольный период по срезам оценки (этап 3 «анализа на дату»), сразу в ответе.
+
+    Состояние закупок на конец дня перед ``since`` и на конец дня ``until`` (ряд «история на даты», где он
+    посчитан, иначе последний живой срез) и разница: вошли в красную зону и вышли из неё, новые, рост и снижение
+    балла, появившиеся и снятые коды рисков. Без модели.
+
+    Args:
+        since: Начало периода ``ГГГГ-ММ-ДД``.
+        until: Конец периода ``ГГГГ-ММ-ДД``.
+        organisation_id: Только закупки этой организации как заказчика (все строки группы).
+        x_api_database: Окружение внешней системы.
+
+    Returns:
+        dict: см. :func:`risk_monitoring.range_summary.build`.
+
+    Raises:
+        HTTPException: 400 — неверные даты.
+    """
+    from configs.ai_repo import AIRepo
+    from configs.http_client_manager import HTTPClientManager
+    from risk_monitoring import range_summary as rs
+
+    _check_dates(since, until)
+    if not since or not until or since > until:
+        raise HTTPException(status_code=400, detail="Нужны since ≤ until")
+    env = x_api_database.lower()
+    async with HTTPClientManager(timeout=120.0) as mgr, AIRepo() as repo:
+        from risk_monitoring.org_analyzer import OrgAnalyzer
+
+        oa = OrgAnalyzer(mgr, x_api_database, repo, push_results=False, use_llm=False, roles=("customer",),
+                         period_months=600)
+        ids = await oa.contract_ids([organisation_id]) if organisation_id else None
+        prev = rs.day_before(since)
+        start = rs.merge_states(await repo.snapshots_at(env, "contract", prev, ids, source="history"),
+                                await repo.snapshots_at(env, "contract", prev, ids))
+        end = rs.merge_states(await repo.snapshots_at(env, "contract", until, ids, source="history"),
+                              await repo.snapshots_at(env, "contract", until, ids))
+        out = rs.build(start, end, since, until)
+        listed = sorted({x["card_id"] for k in ("to_red", "from_red", "score_up", "score_down") for x in out[k]["items"]})
+        if listed:
+            cards = {int(r["id"]): r for r in await oa._safe_query("daily_cards.sql", ids=listed)}
+            out = rs.build(start, end, since, until, cards)
+    if organisation_id:
+        out["organisation_id"] = organisation_id
+    return out
