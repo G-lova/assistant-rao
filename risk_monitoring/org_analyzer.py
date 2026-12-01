@@ -264,6 +264,7 @@ class OrgAnalyzer:
                                            {"org_resume": PROMPT_VERSION} if self.llm else {})
         pipeline["schema_version"] = org_profile.SCHEMA_VERSION
         ai["pipeline"] = pipeline
+        ai["as_of"] = date.today().isoformat()   # дата состояния профиля (01.12.2026) — для истории Псвод на дашбордах
         result = {"status": "done" if (ai.get("customer") or ai.get("supplier")) else "no_data", "pushed": False,
                   **summary, "ai_analysis": ai}
         if self.push_results and result["status"] == "done":

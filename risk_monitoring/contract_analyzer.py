@@ -63,6 +63,19 @@ def _counts(results: List[Dict[str, Any]]) -> Dict[str, int]:
     return out
 
 
+def snapshots_as_of(built: Dict[str, Any]) -> str:
+    """Дата состояния результата закупки ``ГГГГ-ММ-ДД``: дата самого позднего учтённого события ЕИС (лента
+    ``events`` — от новых), без событий — сегодня."""
+    from datetime import date
+
+    events = [e for e in built.get("events") or [] if isinstance(e, dict) and e.get("event_at")]
+    day = str(events[0]["event_at"])[:10] if events else ""
+    try:
+        return date.fromisoformat(day).isoformat()
+    except ValueError:
+        return date.today().isoformat()
+
+
 def rescore(built: Dict[str, Any], cfg: Any = settings) -> None:
     """Пересчёт порядка рисков, балла, зоны и интегрального риска после изменения уровней (исключения по
     документам, затухание). Прошлый балл для изменения — прежний ``profile.previous_score``."""
@@ -405,6 +418,9 @@ class ContractAnalyzer:
         from risk_monitoring import resume_entities
 
         ai = {**built, "resume": resume, "pipeline": pipeline, "analyzed_at": passport.now_iso(),
+              # дата состояния (01.12.2026): самое позднее учтённое событие ЕИС — для истории балла на дашбордах
+              # (журнал ai_analysis_log строит точки по ней, а не по времени записи)
+              "as_of": snapshots_as_of(built),
               # заказчик и поставщик — для ссылок на организации в тексте модели (дашборды, 12.11.2026)
               "resume_entities": resume_entities.finalize(resume_entities.for_purchase(built.get("passport")),
                                                           resume)}
