@@ -450,6 +450,9 @@ class DailyRequest(BaseModel):
         date: Дата выгрузки ``ГГГГ-ММ-ДД`` (``risk_monitoring_eis_archives.exact_date``).
         stages: Этапы (``files``, ``xml``, ``contracts``, ``customers``, ``summary``); пусто — все.
         force: Пересобрать готовую сводку (только в режиме отладки; документы повторно не анализируются).
+        refresh: Дозагрузка за уже обработанную дату (01.12.2026): прогон выполняется, даже если сводка готова, —
+            анализируются только новые документы, пересобираются затронутые закупки и сводка за дату (по всем
+            документам даты, старым и новым). Режим отладки не нужен.
         push: Записывать результаты этапов во внешнюю БД; ``None`` — ``settings.DAILY_PUSH``.
         use_llm: Резюме пишет модель.
     """
@@ -457,6 +460,7 @@ class DailyRequest(BaseModel):
     date: str
     stages: List[str] = Field(default_factory=list)
     force: bool = False
+    refresh: bool = False
     push: Optional[bool] = None
     use_llm: bool = True
 
@@ -502,7 +506,8 @@ async def run_daily(req: DailyRequest, x_api_database: str = Header(default="dev
 
     task = rm_daily_task.apply_async(
         args=[x_api_database, req.date],
-        kwargs={"force": req.force, "push": req.push, "use_llm": req.use_llm, "stages": req.stages or None},
+        kwargs={"force": req.force, "push": req.push, "use_llm": req.use_llm, "stages": req.stages or None,
+                "refresh": req.refresh},
         queue="risk_monitoring")
     return {"task_id": task.id, "date": req.date, "status": "queued"}
 

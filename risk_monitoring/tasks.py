@@ -1186,9 +1186,14 @@ def rm_period_task(self, environment: str = None, kinds: List[str] = None, perio
 
 
 async def _daily_run(environment: str, export_date: str, force: bool, push: bool, use_llm: bool,
-                     stages: List[str] = None) -> Dict[str, Any]:
-    """Прогон за дату с защитой от повтора: готовая сводка возвращается без пересчёта (кроме ``force``),
-    идущий прогон второй раз не запускается."""
+                     stages: List[str] = None, refresh: bool = False) -> Dict[str, Any]:
+    """Прогон за дату с защитой от повтора: готовая сводка возвращается без пересчёта (кроме ``force`` и
+    ``refresh`` — дозагрузки за обработанную дату), идущий прогон второй раз не запускается.
+
+    ``refresh`` отличается от ``force`` только тем, что не требует режима отладки: в обоих случаях уже
+    проанализированные документы повторно не анализируются (берутся только новые), закупки без изменений входа
+    пропускаются, сводка за дату собирается заново по всем документам даты."""
+    rerun = force or refresh
     from configs.ai_repo import AIRepo
     from configs.http_client_manager import HTTPClientManager
     from risk_monitoring import daily
@@ -1197,7 +1202,7 @@ async def _daily_run(environment: str, export_date: str, force: bool, push: bool
     async with HTTPClientManager(timeout=180.0) as mgr, AIRepo() as repo:
         env = environment.lower()
         stored = (await repo.get_rm_results(env, daily.KIND, [daily.run_key(d)])).get(daily.run_key(d))
-        if not force and daily.completed(stored):
+        if not rerun and daily.completed(stored):
             logger.info(f"Ежедневный прогон {d} ({env}) уже выполнен — повтор не нужен")
             return {"status": "already_done", "date": d, "summary": stored["ai_analysis"]}
         # и с force: два прогона одной даты параллельно делят документы и перезаписывают сводку друг друга
@@ -1211,7 +1216,7 @@ async def _daily_run(environment: str, export_date: str, force: bool, push: bool
                 logger.info(f"Ежедневный прогон {d} ({env}) уже идёт в другом процессе — второй не запускается")
                 return {"status": "already_running", "date": d}
             stored = (await repo.get_rm_results(env, daily.KIND, [daily.run_key(d)])).get(daily.run_key(d))
-            if not force and daily.completed(stored):
+            if not rerun and daily.completed(stored):
                 # первый запуск закончил прогон, пока второй ждал в очереди
                 return {"status": "already_done", "date": d, "summary": stored["ai_analysis"]}
             # одна дата за раз (DAILY_ONE_DATE_AT_A_TIME): 14–15.11.2026 прогоны за 13.11 и 14.11 шли параллельно
@@ -1366,7 +1371,8 @@ def _outcome(out: Any) -> str:
 
 @celery_app.task(bind=True, name="rm_daily_task", soft_time_limit=13500, time_limit=14100)
 def rm_daily_task(self, environment: str, export_date: str, force: bool = False, push: bool = None,
-                  use_llm: bool = True, stages: List[str] = None, chain: int = 0) -> Dict[str, Any]:
+                  use_llm: bool = True, stages: List[str] = None, chain: int = 0,
+                  refresh: bool = False) -> Dict[str, Any]:
     """Ежедневный прогон за дату выгрузки (S0–S4) и сводка (``risk_monitoring.daily``).
 
     Args:
@@ -1377,6 +1383,8 @@ def rm_daily_task(self, environment: str, export_date: str, force: bool = False,
         use_llm: Резюме пишет модель.
         stages: Этапы (по умолчанию все).
         chain: Номер автоматического продолжения (``partial`` / ``failed`` доделываются сами, см. :func:`_continue`).
+        refresh: Дозагрузка за обработанную дату: прогон и при готовой сводке (новые документы, затронутые закупки,
+            сводка); без режима отладки. Продолжения такого прогона — обычные (сводка уже не готова).
 
     Returns:
         Dict[str, Any]: ``status`` (``done`` / ``already_done`` / ``already_running``), ``date``, ``summary``.
@@ -1393,8 +1401,10 @@ def rm_daily_task(self, environment: str, export_date: str, force: bool = False,
         # запросу — готовую с тех пор сводку не пересобираем (21.10.2026: лишние прогоны за 2026-07-03)
         logger.info(f"rm_daily_task[{self.request.id}]: повторная доставка — force не применяется")
         force = False
+    if refresh and (self.request.delivery_info or {}).get("redelivered"):
+        refresh = False   # то же для дозагрузки: готовая с тех пор сводка уже учла её документы
     try:
-        out = asyncio.run(_pulsed(_daily_run(environment, export_date, force, push, use_llm, stages),
+        out = asyncio.run(_pulsed(_daily_run(environment, export_date, force, push, use_llm, stages, refresh),
                                   self.name, self.request.id))
     except BaseException as e:
         # прогон упал или снят по лимиту времени (failed уже сохранён в DailyRun.run) — повтор позже
