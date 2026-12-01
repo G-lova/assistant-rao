@@ -227,4 +227,6 @@ def recalc(ai: Dict[str, Any], entry: Optional[Dict[str, Any]], cfg: Any,
     # тот же формат, что analyzed_at (локальное время сервиса без смещения) — 06.11.2026
     pipe["decisions_recalc_at"] = (now or datetime.now()).strftime("%Y-%m-%dT%H:%M:%S")
     new["pipeline"] = pipe
+    # дата состояния (01.12.2026): решение аналитика меняет оценку в день пересчёта
+    new["as_of"] = (now or datetime.now()).date().isoformat()
     return new

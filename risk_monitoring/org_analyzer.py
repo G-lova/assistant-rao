@@ -264,6 +264,7 @@ class OrgAnalyzer:
                                            {"org_resume": PROMPT_VERSION} if self.llm else {})
         pipeline["schema_version"] = org_profile.SCHEMA_VERSION
         ai["pipeline"] = pipeline
+        ai["as_of"] = date.today().isoformat()   # дата состояния профиля (01.12.2026) — для истории Псвод на дашбордах
         result = {"status": "done" if (ai.get("customer") or ai.get("supplier")) else "no_data", "pushed": False,
                   **summary, "ai_analysis": ai}
         if self.push_results and result["status"] == "done":
@@ -284,8 +285,9 @@ class OrgAnalyzer:
 
     # ------------------------------------------------------------------ аналитика на даты (этап 4, 30.11.2026)
     async def history(self, org_ids: List[int], since: Optional[str] = None, until: Optional[str] = None,
-                      save: bool = True, include_series: bool = False) -> List[Dict[str, Any]]:
-        """Профиль организации на конец каждого месяца ``[since, until]`` — ряд срезов (:mod:`org_history`).
+                      save: bool = True, include_series: bool = False, step: str = "day") -> List[Dict[str, Any]]:
+        """Профиль организации на каждый день ``[since, until]`` (``step = month`` — на конец каждого месяца) —
+        ряд срезов (:mod:`org_history`).
 
         На каждую дату — закупки, опубликованные в окне периода аналитики до неё, с баллом, зоной и рисками из ряда
         «история на даты» закупок и признаками контракта по стадии на эту дату. Без модели, без резюме. Результат
@@ -299,6 +301,8 @@ class OrgAnalyzer:
             until: Последняя дата ряда (по умолчанию — сегодня).
             save: Записать ряд.
             include_series: Вернуть ряд в ответе.
+            step: ``day`` / ``month``. Ряд прореживается: записываются только точки, где Псвод или балл
+                изменились не меньше чем на ``RM_SNAPSHOT_MIN_SCORE_DELTA`` или сменилась зона.
 
         Returns:
             List[Dict[str, Any]]: По организации: ``organisation_id``, ``canonical_id``, ``status``, ``dates``,
@@ -310,7 +314,7 @@ class OrgAnalyzer:
         ids = list(dict.fromkeys(int(i) for i in org_ids))
         until_d = date.fromisoformat(until) if until else date.today()
         since_d = date.fromisoformat(since) if since else oh.window_start(until_d, self.period_months)
-        dates = oh.month_ends(since_d, until_d)
+        dates = oh.series_dates(since_d, until_d, step)
         first_window = oh.window_start(dates[0], self.period_months).isoformat()
         progress.subject(f"История организаций ({len(ids)})")
         rows, targets, result_for = await self._resolve(ids)

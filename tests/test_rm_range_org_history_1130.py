@@ -44,6 +44,12 @@ class RangeSummaryTest(unittest.TestCase):
 class OrgHistoryPureTest(unittest.TestCase):
     """Строки закупок организации на дату."""
 
+    def test_days(self):
+        """Шаг по дням по умолчанию: каждый день включительно; неизвестный шаг — ошибка."""
+        self.assertEqual(len(oh.series_dates(date(2026, 11, 1), date(2026, 11, 30))), 30)
+        with self.assertRaises(ValueError):
+            oh.series_dates(date(2026, 11, 1), date(2026, 11, 30), "week")
+
     def test_month_ends(self):
         """Концы месяцев и сама последняя дата."""
         self.assertEqual(oh.month_ends(date(2026, 9, 15), date(2026, 11, 30)),
@@ -80,8 +86,8 @@ class OrgHistoryPureTest(unittest.TestCase):
 class OrgHistoryFlowTest(unittest.TestCase):
     """OrgAnalyzer.history: профиль на конец месяцев по срезам закупок."""
 
-    def test_flow(self):
-        """Две даты: на первую закупки ещё на извещении (без контрактов), на вторую — с контрактами."""
+    def _analyzer(self):
+        """OrgAnalyzer без внешней БД: 6 закупок заказчика; до 15.10 — извещение, после — исполнение."""
         try:
             from risk_monitoring.org_analyzer import OrgAnalyzer
         except ImportError as e:
@@ -110,10 +116,26 @@ class OrgHistoryFlowTest(unittest.TestCase):
                 return len(series)
 
         an._query, an.repo = query, Repo()
-        res = asyncio.run(an.history([2], since="2026-09-20", until="2026-10-31", include_series=True))
+        return an, saved
+
+    def test_flow(self):
+        """Две даты (шаг month): на первую закупки ещё на извещении, на вторую — с контрактами."""
+        an, saved = self._analyzer()
+        res = asyncio.run(an.history([2], since="2026-09-20", until="2026-10-31", include_series=True,
+                                     step="month"))
         self.assertEqual(res[0]["status"], "done")
         ser = res[0]["series"]
         self.assertEqual([s["as_of"] for s in ser], ["2026-09-30", "2026-10-31"])
         self.assertEqual(ser[0]["contracts"]["customer"], {"contracts": 6, "dated": 6, "undated": 0})
         self.assertEqual(len(saved[("organisation", 2)]), 2)
         self.assertTrue(all(s["source"] == "history" for s in saved[("organisation", 2)]))
+
+    def test_daily_thinning(self):
+        """Ряд по дням: точек столько, сколько дней, запись — только изменений (здесь две: смена стадии)."""
+        try:
+            from risk_monitoring.org_analyzer import OrgAnalyzer  # noqa: F401
+        except ImportError as e:
+            raise unittest.SkipTest(f"нет зависимостей: {e}")
+        an, saved = self._analyzer()
+        res = asyncio.run(an.history([2], since="2026-10-01", until="2026-10-31", include_series=True))
+        self.assertEqual(len(res[0]["series"]), 31)

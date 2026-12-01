@@ -1,4 +1,4 @@
-"""Аналитика организации на дату (этап 4 «анализа на дату», 30.11.2026).
+"""Аналитика организации на дату (этап 4 «анализа на дату», 30.11.2026; с 01.12.2026 — на каждый день).
 
 Профиль организации (``OrgAnalyzer``) строится по её закупкам за период аналитики: признаки из карточек ЕИС
 (``customer_contracts.sql``) и балл, зона и риски каждой закупки. Внешняя система хранит и то и другое только
@@ -47,6 +47,27 @@ def month_ends(since: date, until: date) -> List[date]:
         y, m = (y + 1, 1) if m == 12 else (y, m + 1)
     out.append(until)
     return out
+
+
+def days(since: date, until: date) -> List[date]:
+    """Каждый день от ``since`` до ``until`` включительно."""
+    from datetime import timedelta
+
+    return [since + timedelta(days=i) for i in range((until - since).days + 1)] if until >= since else [until]
+
+
+def series_dates(since: date, until: date, step: str = "day") -> List[date]:
+    """Даты ряда организации: ``day`` — каждый день (по умолчанию, 01.12.2026: профиль меняется и без событий —
+    закупки выходят из окна периода), ``month`` — конец каждого месяца (быстрее в 30 раз).
+
+    Raises:
+        ValueError: Неизвестный шаг.
+    """
+    if step == "day":
+        return days(since, until)
+    if step == "month":
+        return month_ends(since, until)
+    raise ValueError(f"шаг ряда — day или month, не {step!r}")
 
 
 def window_start(on: date, months: int) -> date:

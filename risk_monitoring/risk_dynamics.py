@@ -287,4 +287,6 @@ def recalc_decay(ai: Dict[str, Any], cfg: Any, now: Optional[datetime] = None) -
     pipe = dict(new.get("pipeline") or {})
     pipe["decay_recalc_at"] = _now(now).isoformat(timespec="seconds")
     new["pipeline"] = pipe
+    # дата состояния (01.12.2026): затухание меняет оценку на дату пересчёта
+    new["as_of"] = _now(now).date().isoformat()
     return new
