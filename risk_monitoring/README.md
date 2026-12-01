@@ -260,7 +260,9 @@ S0 — один запрос по дате: `daily_xml.sql` (сведения о
 ### Аналитика организации на даты (этап 4, `risk_monitoring/org_history.py`)
 
 `POST /risk-monitoring/organisations/history` `{"ids": [...], "period_months": 12, "since": null, "until": null,
-"include_series": false, "with_contracts": true}` — профиль на конец каждого месяца: закупки, опубликованные в окне
+"include_series": false, "with_contracts": true, "step": "day"}` — профиль на каждый день (`step = month` — на
+конец месяца; организации группами по `RM_ORG_HISTORY_GROUP`, остаток после `RM_ORG_HISTORY_BUDGET_SEC` — в новой
+задаче): закупки, опубликованные в окне
 периода до даты, с баллом и рисками из ряда «история на даты» закупок (`with_contracts` — сначала он
 пересчитывается) и признаками контракта по стадии на дату (до контракта — без поставщика и цены, на извещении — без
 протокола, расторжение — только если расторгнута). Пени и изменения после контракта — текущие (`approximations`).

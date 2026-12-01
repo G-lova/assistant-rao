@@ -656,8 +656,12 @@ def rm_contracts_history_task(self, environment: str, card_ids: List[int] = None
 @celery_app.task(bind=True, name="rm_orgs_history_task", soft_time_limit=10500, time_limit=10800)
 def rm_orgs_history_task(self, environment: str, organisation_ids: List[int], period_months: int = None,
                          since: str = None, until: str = None, include_series: bool = False,
-                         with_contracts: bool = True) -> Dict[str, Any]:
-    """Аналитика организаций на конец каждого месяца (этап 4, :meth:`OrgAnalyzer.history`).
+                         with_contracts: bool = True, step: str = "day") -> Dict[str, Any]:
+    """Аналитика организаций на каждый день (``step = month`` — на конец месяца), этап 4, :meth:`OrgAnalyzer.history`.
+
+    Организации считаются группами по ``RM_ORG_HISTORY_GROUP`` (срезы закупок на дату читаются одним запросом на
+    группу). Если задача работает дольше ``RM_ORG_HISTORY_BUDGET_SEC``, оставшиеся организации уходят в новую
+    задачу того же вида (её id — ``continued``): ряд за 3 года для сотен организаций не помещается в предел задачи.
 
     Сначала (``with_contracts``) — история закупок организаций, опубликованных с начала окна первой даты: профиль на
     дату берёт балл и риски закупок из их ряда. Без модели; результаты во внешней БД и у нас не меняются — ряды
@@ -671,10 +675,14 @@ def rm_orgs_history_task(self, environment: str, organisation_ids: List[int], pe
         until: Последняя дата ряда (по умолчанию — сегодня).
         include_series: Вернуть ряды в ответе.
         with_contracts: Сначала пересчитать историю закупок организаций.
+        step: ``day`` / ``month``.
 
     Returns:
-        Dict[str, Any]: ``contracts`` (итог истории закупок), ``results`` по организациям.
+        Dict[str, Any]: ``contracts`` (итог истории закупок), ``results`` по организациям, ``continued`` — задача
+        с оставшимися организациями.
     """
+    import time
+
 
     async def run() -> Dict[str, Any]:
         """История закупок организаций, затем профили на даты."""
@@ -690,7 +698,7 @@ def rm_orgs_history_task(self, environment: str, organisation_ids: List[int], pe
         months = int(period_months or settings.ORG_PERIOD_MONTHS)
         until_d = date.fromisoformat(until) if until else date.today()
         since_d = date.fromisoformat(since) if since else oh.window_start(until_d, months)
-        first_window = oh.window_start(oh.month_ends(since_d, until_d)[0], months)
+        first_window = oh.window_start(oh.series_dates(since_d, until_d, step)[0], months)
         out: Dict[str, Any] = {}
         async with HTTPClientManager(timeout=180.0) as mgr, AIRepo() as repo:
             if with_contracts:
@@ -700,10 +708,24 @@ def rm_orgs_history_task(self, environment: str, organisation_ids: List[int], pe
                                         period_months=span).contract_ids([int(i) for i in organisation_ids])
                 out["contracts"] = _history_summary(await _history_ids(mgr, repo, environment, ids, until))
             oa = OrgAnalyzer(mgr, environment, repo, push_results=False, use_llm=False, period_months=months)
-            out["results"] = await oa.history([int(i) for i in organisation_ids], since_d.isoformat(),
-                                              until_d.isoformat(), include_series=include_series)
+            ids = [int(i) for i in organisation_ids]
+            group = int(getattr(settings, "RM_ORG_HISTORY_GROUP", 20))
+            budget = float(getattr(settings, "RM_ORG_HISTORY_BUDGET_SEC", 9000))
+            out["results"] = []
+            for i in range(0, len(ids), group):
+                if time.monotonic() - started > budget:
+                    rest = ids[i:]
+                    task = rm_orgs_history_task.apply_async(
+                        args=[environment, rest], queue="risk_monitoring",
+                        kwargs={"period_months": period_months, "since": since, "until": until,
+                                "include_series": include_series, "with_contracts": False, "step": step})
+                    out["continued"] = {"task_id": task.id, "organisations": len(rest)}
+                    break
+                out["results"] += await oa.history(ids[i:i + group], since_d.isoformat(), until_d.isoformat(),
+                                                   include_series=include_series, step=step)
         return out
 
+    started = time.monotonic()   # бюджет задачи: дольше — остаток организаций в новую задачу
     out = asyncio.run(_pulsed(run(), self.name, self.request.id))
     logger.info(f"История организаций ({environment}): {out.get('contracts')}, организаций "
                 f"{len(out.get('results') or [])}")

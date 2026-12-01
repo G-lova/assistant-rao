@@ -20,7 +20,7 @@
   ``POST /risk-monitoring/contracts/history/all`` — то же по всем проанализированным закупкам (фоном, страницами),
   ``GET /risk-monitoring/contracts/history/all`` — ход прохода;
 * ``POST /risk-monitoring/rules/recalc`` — разовая пересборка закупок, чьи правила портала расходятся с результатом;
-* ``POST /risk-monitoring/organisations/history`` — аналитика организаций на конец каждого месяца (ряд срезов);
+* ``POST /risk-monitoring/organisations/history`` — аналитика организаций на каждый день (ряд срезов);
 * ``GET /risk-monitoring/summary/range?since=&until=`` — сводка за произвольный период по срезам оценки;
 * статус задачи — существующий ``GET /task/{task_id}``.
 
@@ -909,6 +909,7 @@ class OrgHistoryRequest(BaseModel):
         until: Последняя дата ряда (по умолчанию — сегодня).
         include_series: Вернуть ряды в результате задачи.
         with_contracts: Сначала пересчитать историю закупок организаций (по умолчанию да).
+        step: ``day`` — каждый день (по умолчанию), ``month`` — конец месяца (быстрее в 30 раз).
     """
 
     ids: List[int]
@@ -917,6 +918,7 @@ class OrgHistoryRequest(BaseModel):
     until: Optional[str] = None
     include_series: bool = False
     with_contracts: bool = True
+    step: str = Field(default="day", pattern="^(day|month)$")
 
 
 def _check_dates(*values: Optional[str]) -> None:
@@ -935,7 +937,8 @@ def _check_dates(*values: Optional[str]) -> None:
 @router.post("/organizations/history", status_code=status.HTTP_202_ACCEPTED, include_in_schema=False)
 async def organisations_history(req: OrgHistoryRequest,
                                 x_api_database: str = Header(default="dev", alias="X-API-Database")):
-    """Ставит в очередь аналитику организаций на конец каждого месяца (этап 4 «анализа на дату»).
+    """Ставит в очередь аналитику организаций на каждый день (этап 4 «анализа на дату»; ``step = month`` — на конец
+    месяца).
 
     Профиль на дату — закупки, опубликованные в окне периода до неё, с баллом и рисками из ряда «история на даты»
     закупок (сначала он пересчитывается, ``with_contracts``) и признаками контракта по стадии на эту дату. Без
@@ -953,7 +956,7 @@ async def organisations_history(req: OrgHistoryRequest,
     task = rm_orgs_history_task.apply_async(
         args=[x_api_database, req.ids],
         kwargs={"period_months": req.period_months, "since": req.since, "until": req.until,
-                "include_series": req.include_series, "with_contracts": req.with_contracts},
+                "include_series": req.include_series, "with_contracts": req.with_contracts, "step": req.step},
         queue="risk_monitoring")
     return {"task_id": task.id, "status": "queued", "organisations": len(req.ids)}
 
