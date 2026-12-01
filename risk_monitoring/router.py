@@ -14,6 +14,14 @@
   готовая сводка;
 * ``POST /risk-monitoring/summary/{week|month}`` — сводка за неделю / месяц из ежедневных сводок;
   ``GET /risk-monitoring/summary/{week|month}/{period}`` — готовая сводка (``2026-W43`` / ``2026-10``);
+* ``GET /risk-monitoring/snapshots/{contract|organisation}/{id}`` — срезы оценки объекта по датам;
+  ``POST /risk-monitoring/snapshots/seed`` — начальное заполнение срезов из сохранённых результатов;
+* ``POST /risk-monitoring/contracts/history`` — история оценки закупок на даты их событий (только код, ряд срезов);
+  ``POST /risk-monitoring/contracts/history/all`` — то же по всем проанализированным закупкам (фоном, страницами),
+  ``GET /risk-monitoring/contracts/history/all`` — ход прохода;
+* ``POST /risk-monitoring/rules/recalc`` — разовая пересборка закупок, чьи правила портала расходятся с результатом;
+* ``POST /risk-monitoring/organisations/history`` — аналитика организаций на конец каждого месяца (ряд срезов);
+* ``GET /risk-monitoring/summary/range?since=&until=`` — сводка за произвольный период по срезам оценки;
 * статус задачи — существующий ``GET /task/{task_id}``.
 
 Окружение внешней системы — заголовок ``X-API-Database`` (как в остальных эндпоинтах).
@@ -442,6 +450,9 @@ class DailyRequest(BaseModel):
         date: Дата выгрузки ``ГГГГ-ММ-ДД`` (``risk_monitoring_eis_archives.exact_date``).
         stages: Этапы (``files``, ``xml``, ``contracts``, ``customers``, ``summary``); пусто — все.
         force: Пересобрать готовую сводку (только в режиме отладки; документы повторно не анализируются).
+        refresh: Дозагрузка за уже обработанную дату (01.12.2026): прогон выполняется, даже если сводка готова, —
+            анализируются только новые документы, пересобираются затронутые закупки и сводка за дату (по всем
+            документам даты, старым и новым). Режим отладки не нужен.
         push: Записывать результаты этапов во внешнюю БД; ``None`` — ``settings.DAILY_PUSH``.
         use_llm: Резюме пишет модель.
     """
@@ -449,6 +460,7 @@ class DailyRequest(BaseModel):
     date: str
     stages: List[str] = Field(default_factory=list)
     force: bool = False
+    refresh: bool = False
     push: Optional[bool] = None
     use_llm: bool = True
 
@@ -494,7 +506,8 @@ async def run_daily(req: DailyRequest, x_api_database: str = Header(default="dev
 
     task = rm_daily_task.apply_async(
         args=[x_api_database, req.date],
-        kwargs={"force": req.force, "push": req.push, "use_llm": req.use_llm, "stages": req.stages or None},
+        kwargs={"force": req.force, "push": req.push, "use_llm": req.use_llm, "stages": req.stages or None,
+                "refresh": req.refresh},
         queue="risk_monitoring")
     return {"task_id": task.id, "date": req.date, "status": "queued"}
 
@@ -652,3 +665,344 @@ async def reparse_checks_endpoint(req: ReparseChecksRequest,
     task = rm_reparse_checks_task.apply_async(
         kwargs={"environment": x_api_database, "since": req.since, "push": req.push}, queue="risk_monitoring")
     return {"task_id": task.id, "since": req.since, "status": "queued"}
+
+
+# ---------------------------------------------------------------- срезы оценки на дату (этап 1, 30.11.2026)
+class SnapshotsSeedRequest(BaseModel):
+    """Начальное заполнение срезов оценки.
+
+    Attributes:
+        kinds: Виды: ``contract``, ``organisation`` (по умолчанию оба).
+    """
+
+    kinds: Optional[List[str]] = None
+
+
+@router.post("/snapshots/seed", status_code=status.HTTP_202_ACCEPTED)
+async def seed_snapshots(req: SnapshotsSeedRequest,
+                         x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Ставит в очередь начальное заполнение срезов оценки (``rm_snapshots``) из сохранённых у нас результатов.
+
+    Объектам без срезов добавляется срез текущего состояния (``source = seed``); повторный запуск ничего не
+    дублирует. Только внутренняя БД сервиса, без модели и без записи во внешнюю систему.
+
+    Args:
+        req: Виды объектов.
+        x_api_database: Окружение внешней системы.
+
+    Returns:
+        dict: ``task_id`` (статус — ``GET /task/{task_id}``).
+
+    Raises:
+        HTTPException: 400 — неизвестный вид.
+    """
+    from risk_monitoring import snapshots
+    from risk_monitoring.tasks import rm_snapshots_seed_task
+
+    bad = [k for k in (req.kinds or []) if k not in snapshots.KINDS]
+    if bad:
+        raise HTTPException(status_code=400, detail=f"Неизвестный вид: {', '.join(bad)}; допустимы: "
+                                                    f"{', '.join(snapshots.KINDS)}")
+    task = rm_snapshots_seed_task.apply_async(args=[x_api_database, req.kinds], queue="risk_monitoring")
+    return {"task_id": task.id, "status": "queued"}
+
+
+@router.get("/snapshots/{kind}/{external_id}")
+async def get_snapshots(kind: str, external_id: int, since: Optional[str] = None, until: Optional[str] = None,
+                        x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Срезы оценки закупки или организации по дате состояния (старые первыми).
+
+    Args:
+        kind: ``contract`` (id карточки закупки) или ``organisation`` (id организации).
+        external_id: id во внешней БД.
+        since: С даты ``ГГГГ-ММ-ДД`` включительно.
+        until: По дату ``ГГГГ-ММ-ДД`` включительно.
+        x_api_database: Окружение внешней системы.
+
+    Returns:
+        dict: ``kind``, ``id``, ``snapshots`` — срезы (``as_of``, ``source``, ``score``, ``zone``, ``stage``,
+        ``risk_codes``, ``recorded_at`` …).
+
+    Raises:
+        HTTPException: 400 — неизвестный вид или неверная дата; 503 — срезы ещё не ведутся (нет таблицы).
+    """
+    from datetime import date
+
+    from configs.ai_repo import AIRepo, _undefined_table
+    from risk_monitoring import snapshots
+
+    if kind not in snapshots.KINDS:
+        raise HTTPException(status_code=400, detail=f"Вид — {' или '.join(snapshots.KINDS)}")
+    for v in (since, until):
+        if v:
+            try:
+                date.fromisoformat(v)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Дата — ГГГГ-ММ-ДД")
+    async with AIRepo() as repo:
+        try:
+            rows = await repo.rm_snapshots(x_api_database.lower(), kind, external_id, since, until)
+        except Exception as e:  # noqa: BLE001
+            if _undefined_table(e):
+                raise HTTPException(status_code=503, detail="Срезы оценки ещё не ведутся: нет таблицы rm_snapshots")
+            raise
+    return {"kind": kind, "id": external_id, "snapshots": rows}
+
+
+class HistoryRequest(BaseModel):
+    """История оценки закупок на даты событий.
+
+    Attributes:
+        ids: id карточек закупок.
+        organisation_ids: Организации — все их закупки за период аналитики.
+        period_months: Период для организаций, месяцев (по умолчанию 12).
+        until: Последняя дата ряда ``ГГГГ-ММ-ДД`` (по умолчанию — все события).
+        include_series: Вернуть ряды в результате задачи.
+    """
+
+    ids: List[int] = Field(default_factory=list)
+    organisation_ids: List[int] = Field(default_factory=list)
+    period_months: Optional[int] = Field(default=None, ge=1, le=60)
+    until: Optional[str] = None
+    include_series: bool = False
+
+
+@router.post("/contracts/history", status_code=status.HTTP_202_ACCEPTED)
+async def contracts_history(req: HistoryRequest, x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Ставит в очередь расчёт истории оценки закупок на даты их событий ЕИС (этап 2 «анализа на дату»).
+
+    На каждую дату события закупка собирается заново из того, что было известно к концу дня, с затуханием рисков на
+    эту дату. Без модели. Результат закупок во внешней БД и у нас не меняется; ряд срезов —
+    ``GET /risk-monitoring/snapshots/contract/{id}`` (``source = history``).
+
+    Args:
+        req: Закупки и/или организации, дата окончания ряда.
+        x_api_database: Окружение внешней системы.
+
+    Returns:
+        dict: ``task_id`` (статус и итог — ``GET /task/{task_id}``).
+
+    Raises:
+        HTTPException: 400 — нет ни закупок, ни организаций; слишком много id; неверная дата.
+    """
+    from datetime import date
+
+    from risk_monitoring.tasks import rm_contracts_history_task
+
+    if not req.ids and not req.organisation_ids:
+        raise HTTPException(status_code=400, detail="Нужны ids закупок или organisation_ids")
+    if len(req.ids) > MAX_IDS or len(req.organisation_ids) > MAX_IDS:
+        raise HTTPException(status_code=400, detail=f"Не больше {MAX_IDS} id за запрос")
+    if req.until:
+        try:
+            date.fromisoformat(req.until)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="until — ГГГГ-ММ-ДД")
+    task = rm_contracts_history_task.apply_async(
+        args=[x_api_database], kwargs={"card_ids": req.ids, "organisation_ids": req.organisation_ids,
+                                       "period_months": req.period_months, "until": req.until,
+                                       "include_series": req.include_series},
+        queue="risk_monitoring")
+    return {"task_id": task.id, "status": "queued", "contracts": len(req.ids),
+            "organisations": len(req.organisation_ids)}
+
+
+class HistoryAllRequest(BaseModel):
+    """Полный проход истории оценки.
+
+    Attributes:
+        until: Последняя дата рядов ``ГГГГ-ММ-ДД`` (по умолчанию — все события).
+        restart: Начать заново, даже если проход идёт.
+    """
+
+    until: Optional[str] = None
+    restart: bool = False
+
+
+@router.post("/contracts/history/all", status_code=status.HTTP_202_ACCEPTED)
+async def contracts_history_all(req: HistoryAllRequest,
+                                x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Запускает историю оценки по всем закупкам, у которых есть результат анализа (фоном, страницами по
+    ``RM_HISTORY_ALL_PAGE``). Без модели; ждёт, пока ежедневный прогон не доделан. Идущий проход без ``restart`` не
+    перезапускается — возвращается его ход.
+
+    Args:
+        req: Дата окончания рядов, перезапуск.
+        x_api_database: Окружение внешней системы.
+
+    Returns:
+        dict: Ход прохода (``run_id``, ``status``, ``after_id``, ``totals``), ``started``.
+
+    Raises:
+        HTTPException: 400 — неверная дата.
+    """
+    from datetime import date
+
+    from risk_monitoring.tasks import start_history_all
+
+    if req.until:
+        try:
+            date.fromisoformat(req.until)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="until — ГГГГ-ММ-ДД")
+    return await start_history_all(x_api_database, req.until, req.restart)
+
+
+@router.get("/contracts/history/all")
+async def contracts_history_all_state(x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Ход полного прохода истории оценки: ``status`` (``running`` / ``done``), ``after_id`` — последний обработанный
+    id закупки, ``totals`` — закупок, со срезами, без событий, ошибок, срезов записано.
+
+    Raises:
+        HTTPException: 404 — проход не запускался.
+    """
+    from risk_monitoring.tasks import history_all_state
+
+    state = await history_all_state(x_api_database)
+    if not state:
+        raise HTTPException(status_code=404, detail="Полный проход истории не запускался")
+    return state
+
+
+class RulesRecalcRequest(BaseModel):
+    """Разовая пересборка закупок после пересчёта правил портала.
+
+    Attributes:
+        portion: Закупок к пересборке за шаг (по умолчанию ``RM_RULES_RECALC_PORTION``).
+    """
+
+    portion: Optional[int] = Field(default=None, ge=1, le=500)
+
+
+@router.post("/rules/recalc", status_code=status.HTTP_202_ACCEPTED)
+async def rules_recalc(req: RulesRecalcRequest, x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Ставит в очередь разовую пересборку закупок, у которых сработавшие правила портала
+    (``risk_monitoring_evaluation_results``) расходятся с учтёнными в их результате.
+
+    Для выравнивания после пересчёта правил вне порядка «загрузка → правила → ежедневный анализ»: закупки,
+    собранные до пересчёта, смена формул на портале. Совпадающие закупки только помечаются, без модели; расходящиеся
+    пересобираются порциями, пока они есть, но не дольше ``RM_RULES_RECALC_MANUAL_SEC`` за вызов — остаток берёт
+    повторный вызов. Ждёт ежедневный прогон (иначе ``skipped``).
+
+    Args:
+        req: Порция.
+        x_api_database: Окружение внешней системы.
+
+    Returns:
+        dict: ``task_id`` (итог — ``GET /task/{task_id}``: ``checked``, ``consistent``, ``stale``, ``processed``,
+        ``left``).
+    """
+    from risk_monitoring.tasks import rm_rules_recalc_task
+
+    task = rm_rules_recalc_task.apply_async(args=[x_api_database], kwargs={"portion": req.portion, "manual": True},
+                                            queue="risk_monitoring")
+    return {"task_id": task.id, "status": "queued"}
+
+
+class OrgHistoryRequest(BaseModel):
+    """Аналитика организаций на даты.
+
+    Attributes:
+        ids: id организаций.
+        period_months: Период аналитики, месяцев (по умолчанию 12).
+        since: Первая дата ряда ``ГГГГ-ММ-ДД`` (по умолчанию — ``until`` минус период).
+        until: Последняя дата ряда (по умолчанию — сегодня).
+        include_series: Вернуть ряды в результате задачи.
+        with_contracts: Сначала пересчитать историю закупок организаций (по умолчанию да).
+    """
+
+    ids: List[int]
+    period_months: Optional[int] = Field(default=None, ge=1, le=60)
+    since: Optional[str] = None
+    until: Optional[str] = None
+    include_series: bool = False
+    with_contracts: bool = True
+
+
+def _check_dates(*values: Optional[str]) -> None:
+    """400, если дата не ``ГГГГ-ММ-ДД``."""
+    from datetime import date
+
+    for v in values:
+        if v:
+            try:
+                date.fromisoformat(v)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Дата — ГГГГ-ММ-ДД")
+
+
+@router.post("/organisations/history", status_code=status.HTTP_202_ACCEPTED)
+@router.post("/organizations/history", status_code=status.HTTP_202_ACCEPTED, include_in_schema=False)
+async def organisations_history(req: OrgHistoryRequest,
+                                x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Ставит в очередь аналитику организаций на конец каждого месяца (этап 4 «анализа на дату»).
+
+    Профиль на дату — закупки, опубликованные в окне периода до неё, с баллом и рисками из ряда «история на даты»
+    закупок (сначала он пересчитывается, ``with_contracts``) и признаками контракта по стадии на эту дату. Без
+    модели. Результат организаций во внешней БД и у нас не меняется; ряд —
+    ``GET /risk-monitoring/snapshots/organisation/{id}`` (``source = history``).
+
+    Raises:
+        HTTPException: 400 — нет id, слишком много id, неверная дата.
+    """
+    from risk_monitoring.tasks import rm_orgs_history_task
+
+    if not req.ids or len(req.ids) > MAX_IDS:
+        raise HTTPException(status_code=400, detail=f"Нужно от 1 до {MAX_IDS} id")
+    _check_dates(req.since, req.until)
+    task = rm_orgs_history_task.apply_async(
+        args=[x_api_database, req.ids],
+        kwargs={"period_months": req.period_months, "since": req.since, "until": req.until,
+                "include_series": req.include_series, "with_contracts": req.with_contracts},
+        queue="risk_monitoring")
+    return {"task_id": task.id, "status": "queued", "organisations": len(req.ids)}
+
+
+@router.get("/summary/range")
+async def summary_range(since: str, until: str, organisation_id: Optional[int] = None,
+                        x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Сводка за произвольный период по срезам оценки (этап 3 «анализа на дату»), сразу в ответе.
+
+    Состояние закупок на конец дня перед ``since`` и на конец дня ``until`` (ряд «история на даты», где он
+    посчитан, иначе последний живой срез) и разница: вошли в красную зону и вышли из неё, новые, рост и снижение
+    балла, появившиеся и снятые коды рисков. Без модели.
+
+    Args:
+        since: Начало периода ``ГГГГ-ММ-ДД``.
+        until: Конец периода ``ГГГГ-ММ-ДД``.
+        organisation_id: Только закупки этой организации как заказчика (все строки группы).
+        x_api_database: Окружение внешней системы.
+
+    Returns:
+        dict: см. :func:`risk_monitoring.range_summary.build`.
+
+    Raises:
+        HTTPException: 400 — неверные даты.
+    """
+    from configs.ai_repo import AIRepo
+    from configs.http_client_manager import HTTPClientManager
+    from risk_monitoring import range_summary as rs
+
+    _check_dates(since, until)
+    if not since or not until or since > until:
+        raise HTTPException(status_code=400, detail="Нужны since ≤ until")
+    env = x_api_database.lower()
+    async with HTTPClientManager(timeout=120.0) as mgr, AIRepo() as repo:
+        from risk_monitoring.org_analyzer import OrgAnalyzer
+
+        oa = OrgAnalyzer(mgr, x_api_database, repo, push_results=False, use_llm=False, roles=("customer",),
+                         period_months=600)
+        ids = await oa.contract_ids([organisation_id]) if organisation_id else None
+        prev = rs.day_before(since)
+        start = rs.merge_states(await repo.snapshots_at(env, "contract", prev, ids, source="history"),
+                                await repo.snapshots_at(env, "contract", prev, ids))
+        end = rs.merge_states(await repo.snapshots_at(env, "contract", until, ids, source="history"),
+                              await repo.snapshots_at(env, "contract", until, ids))
+        out = rs.build(start, end, since, until)
+        listed = sorted({x["card_id"] for k in ("to_red", "from_red", "score_up", "score_down") for x in out[k]["items"]})
+        if listed:
+            cards = {int(r["id"]): r for r in await oa._safe_query("daily_cards.sql", ids=listed)}
+            out = rs.build(start, end, since, until, cards)
+    if organisation_id:
+        out["organisation_id"] = organisation_id
+    return out

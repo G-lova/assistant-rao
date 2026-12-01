@@ -138,6 +138,12 @@ celery_app.conf.update(
         'rm_analyze_contracts_task': {'queue': 'risk_monitoring'},
         'rm_analyze_orgs_task': {'queue': 'risk_monitoring'},
         'rm_org_contracts_step_task': {'queue': 'risk_monitoring'},  # порция дозагрузки организации (25.11.2026)
+        'rm_snapshots_seed_task': {'queue': 'risk_monitoring'},  # срезы оценки на дату (30.11.2026)
+        'rm_contracts_history_task': {'queue': 'risk_monitoring'},  # история оценки на даты (30.11.2026)
+        'rm_history_all_task': {'queue': 'risk_monitoring'},
+        'rm_orgs_history_task': {'queue': 'risk_monitoring'},  # аналитика организаций на даты (30.11.2026)
+        'rm_history_refresh_task': {'queue': 'risk_monitoring'},
+        'rm_rules_recalc_task': {'queue': 'risk_monitoring'},  # пересборка после пересчёта правил портала
         'rm_typal_clauses_task': {'queue': 'risk_monitoring'},
         'rm_legal_act_task': {'queue': 'risk_monitoring'},
         # публикации экспертов: скачивание, OCR и модель — та же очередь, что у документов экспертиз
@@ -191,6 +197,18 @@ celery_app.conf.update(
             'task': 'rm_decisions_task',
             'schedule': crontab(minute=f"*/{settings.RISK_DECISION_RECALC_EVERY_MIN}"),
             'options': {'queue': 'risk_monitoring', 'expires': beat_expires(settings.RISK_DECISION_RECALC_EVERY_MIN)},
+        },
+        # Пересборка закупок, у которых портал пересчитал правила после их анализа (30.11.2026)
+        'rm-rules-recalc': {
+            'task': 'rm_rules_recalc_task',
+            'schedule': crontab(minute=f"*/{settings.RM_RULES_RECALC_EVERY_MIN}"),
+            'options': {'queue': 'risk_monitoring', 'expires': beat_expires(settings.RM_RULES_RECALC_EVERY_MIN)},
+        },
+        # История оценки на даты: ряды закупок, пересчитанных за сутки (новые и опоздавшие документы), 30.11.2026
+        'rm-history-refresh': {
+            'task': 'rm_history_refresh_task',
+            'schedule': crontab(hour=settings.RM_HISTORY_REFRESH_HOUR, minute=settings.RM_HISTORY_REFRESH_MINUTE),
+            'options': {'queue': 'risk_monitoring'},
         },
         'typal-clauses-daily': {
             'task': 'rm_typal_clauses_task',

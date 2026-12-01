@@ -41,6 +41,8 @@ class SqlFilesTests(unittest.TestCase):
                 continue
             names |= set(re.findall(r"""["']([\w\-]+\.sql)["']""", (ROOT / f).read_text(encoding="utf-8")))
         names -= {"get_experts.sql", "init.sql"}  # примеры в docstring
+        # текст миграции, который код выполняет сам (rm_snapshots создаётся до применения миграций, 30.11.2026)
+        names -= {n for n in names if (ROOT / "migrations" / n).exists()}
         self.assertTrue(names, "в коде не найдено ссылок на SQL-файлы")
         for name in names:
             self.assertTrue((ROOT / "queries" / name).exists() or (ROOT / "queries" / "rm" / name).exists(),

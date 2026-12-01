@@ -33,6 +33,12 @@ def _load(v: Any) -> Any:
     return json.loads(v) if isinstance(v, str) else v
 
 
+def _undefined_table(e: BaseException) -> bool:
+    """Ошибка «нет такой таблицы» (asyncpg ``UndefinedTableError``, SQLSTATE 42P01). По имени и коду, а не по классу:
+    в тестах asyncpg бывает заглушкой."""
+    return type(e).__name__ == "UndefinedTableError" or getattr(e, "sqlstate", None) == "42P01"
+
+
 def _vec(v: Sequence[float]) -> str:
     """Формат pgvector: '[0.1,0.2,...]' (приводится к vector через $n::vector)."""
     return "[" + ",".join(f"{float(x):.6f}" for x in v) + "]"
@@ -354,6 +360,7 @@ class AIRepo:
         """
         await self.pool.execute(SQL_SAVE_RM_RESULT,
                                 *self._rm_result_args(env, kind, external_id, ai_analysis, pushed, push_error))
+        await self.save_rm_snapshots(env, kind, [(external_id, ai_analysis)])
 
     async def save_rm_results(self, env: str, kind: str,
                               items: List[Tuple[int, Dict[str, Any], bool, Optional[str]]]) -> int:
@@ -376,7 +383,245 @@ class AIRepo:
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 await conn.executemany(SQL_SAVE_RM_RESULT, args)
+        await self.save_rm_snapshots(env, kind, [(eid, ai) for eid, ai, _, _ in items])
         return len(args)
+
+    # ------------------------------------------------------------------ срезы оценки на дату (rm_snapshots)
+    # Таблицы нет (миграция 017 не применена) — срезы выключаются до перезапуска процесса, анализ не страдает
+    _snapshots_off = False
+    _snapshots_create_tried = False
+
+    async def _create_snapshots_table(self) -> bool:
+        """Создаёт ``rm_snapshots`` текстом миграции 017 (``CREATE … IF NOT EXISTS``); одна попытка на процесс.
+
+        Returns:
+            bool: Таблица создана (или уже есть).
+        """
+        from pathlib import Path
+
+        AIRepo._snapshots_create_tried = True
+        sql_path = Path(__file__).resolve().parent.parent / "migrations" / "017_rm_snapshots.sql"
+        try:
+            await self.pool.execute(sql_path.read_text(encoding="utf-8"))
+            logger.info("Таблица rm_snapshots создана (миграция 017)")
+            return True
+        except Exception as e:  # noqa: BLE001 — нет прав, гонка процессов и т. п.
+            try:   # другой процесс мог создать её одновременно с нами
+                if await self.pool.fetchval("SELECT to_regclass('rm_snapshots') IS NOT NULL"):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+            logger.warning(f"Таблица rm_snapshots не создана: {type(e).__name__}: {e}")
+            return False
+
+    async def last_rm_snapshots(self, env: str, kind: str, external_ids: Sequence[int]) -> Dict[int, Dict[str, Any]]:
+        """Последний записанный срез каждого объекта (по времени записи).
+
+        Args:
+            env: Окружение.
+            kind: ``contract`` / ``organisation``.
+            external_ids: id во внешней БД.
+
+        Returns:
+            Dict[int, Dict[str, Any]]: ``id → срез`` (поле ``data``).
+        """
+        ids = sorted({int(i) for i in external_ids if i is not None})
+        if not ids:
+            return {}
+        rows = await self.pool.fetch(
+            "SELECT DISTINCT ON (external_id) external_id, data FROM rm_snapshots "
+            "WHERE env = $1 AND kind = $2 AND external_id = ANY($3::bigint[]) "
+            "ORDER BY external_id, recorded_at DESC, id DESC",
+            env, kind, ids,
+        )
+        return {int(r["external_id"]): _load(r["data"]) for r in rows}
+
+    async def save_rm_snapshots(self, env: str, kind: str, items: Sequence[Tuple[int, Dict[str, Any]]],
+                                source: Optional[str] = None) -> int:
+        """Пишет срезы оценки для результатов закупок и организаций (:mod:`risk_monitoring.snapshots`).
+
+        Вызывается после сохранения результата (:meth:`save_rm_result`, :meth:`save_rm_results`). Срез пишется, только
+        если отличается от последнего по объекту. Любой сбой (нет таблицы, нет соединения) не мешает сохранению
+        результата: срезы — дополнительные данные.
+
+        Args:
+            env: Окружение.
+            kind: Вид результата; срезы только для ``contract`` и ``organisation``.
+            items: ``(external_id, ai_analysis)``.
+            source: Принудительный источник среза (``seed`` — начальное заполнение), иначе — по результату.
+
+        Returns:
+            int: Записано срезов.
+        """
+        from datetime import date as _date
+
+        from configs import settings
+        from risk_monitoring import snapshots
+
+        if kind not in snapshots.KINDS or not items or AIRepo._snapshots_off \
+                or not getattr(settings, "RM_SNAPSHOTS_ENABLED", False):
+            return 0
+        try:
+            last = await self.last_rm_snapshots(env, kind, [eid for eid, _ in items])
+            rows = snapshots.to_write(kind, items, last, float(getattr(settings, "RM_SNAPSHOT_MIN_SCORE_DELTA", 1.0)))
+            if not rows:
+                return 0
+            args = []
+            for eid, snap in rows:
+                if source:
+                    snap = {**snap, "source": source}
+                # asyncpg принимает для date только datetime.date, не строку
+                args.append((env, kind, int(eid), _date.fromisoformat(snap["as_of"]), snap["source"], snap.get("score"), snap.get("zone"),
+                             json.dumps(snap, ensure_ascii=False, default=str)))
+            await self.pool.executemany(
+                "INSERT INTO rm_snapshots (env, kind, external_id, as_of, source, score, zone, data) "
+                "VALUES ($1, $2, $3, $4::date, $5, $6::float8, $7, $8::jsonb)", args)
+            return len(args)
+        except Exception as e:  # noqa: BLE001 — срез не должен ломать сохранение результата
+            if not _undefined_table(e):
+                logger.warning(f"Срезы оценки ({kind}) не записаны: {type(e).__name__}: {e}")
+                return 0
+            # миграцию на проде применяет девопс; чтобы срезы копились и до неё, таблица создаётся тем же
+            # идемпотентным SQL (повторный apply_migrations ничего не сломает). Не вышло — срезы выключаются
+            if not AIRepo._snapshots_create_tried and await self._create_snapshots_table():
+                return await self.save_rm_snapshots(env, kind, items, source)
+            AIRepo._snapshots_off = True
+            logger.warning("Срезы оценки не пишутся: нет таблицы rm_snapshots (миграция 017 не применена)")
+        return 0
+
+    async def replace_history_snapshots(self, env: str, kind: str, external_id: int,
+                                        series: Sequence[Dict[str, Any]], min_delta: float = 1.0) -> int:
+        """Заменяет ряд срезов «история на даты» объекта (``source = history``): удаляет прежний и пишет новый.
+
+        Ряд прореживается так же, как живые срезы: срез, не отличающийся от предыдущего в ряду
+        (:func:`risk_monitoring.snapshots.changed`), не пишется. Срезы анализа, пересчётов и начального заполнения
+        не трогаются. Сбой не выбрасывается: ряд — дополнительные данные.
+
+        Args:
+            env: Окружение.
+            kind: ``contract`` / ``organisation``.
+            external_id: id во внешней БД.
+            series: Срезы по возрастанию ``as_of``.
+            min_delta: Порог изменения балла.
+
+        Returns:
+            int: Записано срезов.
+        """
+        from datetime import date as _date
+
+        from risk_monitoring import snapshots
+
+        if AIRepo._snapshots_off:
+            return 0
+        kept: List[Dict[str, Any]] = []
+        for snap in series:
+            if snapshots.changed(kept[-1] if kept else None, snap, min_delta, ignore_date=True):
+                kept.append(snap)
+        args = [(env, kind, int(external_id), _date.fromisoformat(s["as_of"]), "history", s.get("score"), s.get("zone"),
+                 json.dumps(s, ensure_ascii=False, default=str)) for s in kept]
+        try:
+            async with self.pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute("DELETE FROM rm_snapshots WHERE env = $1 AND kind = $2 AND external_id = $3 "
+                                       "AND source = 'history'", env, kind, int(external_id))
+                    if args:
+                        await conn.executemany(
+                            "INSERT INTO rm_snapshots (env, kind, external_id, as_of, source, score, zone, data) "
+                            "VALUES ($1, $2, $3, $4::date, $5, $6::float8, $7, $8::jsonb)", args)
+            return len(args)
+        except Exception as e:  # noqa: BLE001
+            if _undefined_table(e) and not AIRepo._snapshots_create_tried and await self._create_snapshots_table():
+                return await self.replace_history_snapshots(env, kind, external_id, series, min_delta)
+            logger.warning(f"Ряд срезов {kind} {external_id} не записан: {type(e).__name__}: {e}")
+            return 0
+
+    async def stale_history_ids(self, env: str, hours: int) -> List[int]:
+        """Закупки, результат которых сохранён за последние ``hours`` часов, а ряд «история на даты» с тех пор не
+        пересобирался. Сохранение пересчётом затухания не в счёт: ряд считает затухание сам.
+
+        Returns:
+            List[int]: id закупок; таблицы срезов нет — пусто.
+        """
+        from risk_monitoring import snapshots
+
+        try:
+            rows = await self.pool.fetch(
+                "SELECT r.external_id, r.ai_analysis->'pipeline'->>'decay_recalc_at' AS decay_at, "
+                "r.ai_analysis->'pipeline'->>'decisions_recalc_at' AS decisions_at, "
+                "r.ai_analysis->>'analyzed_at' AS analyzed_at FROM ai_rm_results r "
+                "WHERE r.env = $1 AND r.kind = 'contract' AND r.analyzed_at > NOW() - make_interval(hours => $2::int) "
+                "AND NOT EXISTS (SELECT 1 FROM rm_snapshots s WHERE s.env = r.env AND s.kind = 'contract' "
+                "AND s.external_id = r.external_id AND s.source = 'history' AND s.recorded_at >= r.analyzed_at) "
+                "ORDER BY r.external_id", env, int(hours))
+        except Exception as e:  # noqa: BLE001
+            if not _undefined_table(e):
+                logger.warning(f"Закупки с устаревшей историей не получены: {type(e).__name__}: {e}")
+            return []
+        out = []
+        for r in rows:
+            ai = {"analyzed_at": r["analyzed_at"],
+                  "pipeline": {"decay_recalc_at": r["decay_at"], "decisions_recalc_at": r["decisions_at"]}}
+            if snapshots.source_of(ai) != "decay":
+                out.append(int(r["external_id"]))
+        return out
+
+    async def snapshots_at(self, env: str, kind: str, on: str, external_ids: Optional[Sequence[int]] = None,
+                           source: Optional[str] = None) -> Dict[int, Dict[str, Any]]:
+        """Состояние объектов на конец дня ``on``: последний срез с датой состояния не позже ``on`` (при равной
+        дате — записанный последним).
+
+        Args:
+            env: Окружение.
+            kind: ``contract`` / ``organisation``.
+            on: Дата ``ГГГГ-ММ-ДД``.
+            external_ids: Только эти объекты (по умолчанию — все).
+            source: Только срезы этого источника (``history`` — ряд «на даты»).
+
+        Returns:
+            Dict[int, Dict[str, Any]]: ``id → срез``; таблицы нет — пусто.
+        """
+        from datetime import date as _date
+
+        ids = sorted({int(i) for i in external_ids if i is not None}) if external_ids is not None else None
+        if ids is not None and not ids:
+            return {}
+        try:
+            rows = await self.pool.fetch(
+                "SELECT DISTINCT ON (external_id) external_id, data FROM rm_snapshots "
+                "WHERE env = $1 AND kind = $2 AND as_of <= $3::date "
+                "AND ($4::bigint[] IS NULL OR external_id = ANY($4::bigint[])) AND ($5::text IS NULL OR source = $5) "
+                "ORDER BY external_id, as_of DESC, recorded_at DESC, id DESC",
+                env, kind, _date.fromisoformat(str(on)[:10]), ids, source)
+        except Exception as e:  # noqa: BLE001
+            if not _undefined_table(e):
+                raise
+            return {}
+        return {int(r["external_id"]): _load(r["data"]) for r in rows}
+
+    async def rm_snapshots(self, env: str, kind: str, external_id: int, since: Optional[str] = None,
+                           until: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Срезы объекта по дате состояния (старые первыми); при нескольких срезах на одну дату — все по порядку записи.
+
+        Args:
+            env: Окружение.
+            kind: ``contract`` / ``organisation``.
+            external_id: id во внешней БД.
+            since: Дата ``ГГГГ-ММ-ДД`` — не раньше (включительно).
+            until: Дата ``ГГГГ-ММ-ДД`` — не позже (включительно).
+
+        Returns:
+            List[Dict[str, Any]]: Срезы с ``recorded_at``.
+        """
+        from datetime import date as _date
+
+        rows = await self.pool.fetch(
+            "SELECT data, recorded_at FROM rm_snapshots WHERE env = $1 AND kind = $2 AND external_id = $3 "
+            "AND ($4::date IS NULL OR as_of >= $4::date) AND ($5::date IS NULL OR as_of <= $5::date) "
+            "ORDER BY as_of, recorded_at, id",
+            env, kind, int(external_id),
+            _date.fromisoformat(since) if since else None, _date.fromisoformat(until) if until else None,
+        )
+        return [{**_load(r["data"]), "recorded_at": r["recorded_at"].isoformat(timespec="seconds")} for r in rows]
 
     async def mark_rm_pushed(self, env: str, kind: str, external_id: int) -> None:
         """Отмечает, что сохранённый результат дозаписан во внешнюю БД."""

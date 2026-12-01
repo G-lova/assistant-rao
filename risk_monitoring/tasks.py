@@ -564,6 +564,514 @@ def rm_decay_task(self, environment: str = None, push: bool = None) -> Dict[str,
     return out
 
 
+@celery_app.task(bind=True, name="rm_snapshots_seed_task", soft_time_limit=3500, time_limit=3600)
+def rm_snapshots_seed_task(self, environment: str, kinds: List[str] = None) -> Dict[str, Any]:
+    """Начальное заполнение срезов оценки (``rm_snapshots``) из сохранённых результатов закупок и организаций.
+
+    Срезы копятся с момента выката при каждом сохранении результата; эта задача один раз добавляет срез текущего
+    состояния тем объектам, у которых срезов ещё нет, с ``source = seed``. Объект, у которого срез уже есть и не
+    отличается, пропускается — повторный запуск безопасен. Модель и внешняя БД не используются.
+
+    Args:
+        environment: Окружение.
+        kinds: Виды результатов (по умолчанию ``contract`` и ``organisation``).
+
+    Returns:
+        Dict[str, Any]: По виду — ``checked`` (результатов просмотрено), ``written`` (срезов записано).
+    """
+    from risk_monitoring import snapshots
+
+    kinds = [k for k in (kinds or snapshots.KINDS) if k in snapshots.KINDS]
+
+    async def run() -> Dict[str, Any]:
+        """Постраничный обход ``ai_rm_results`` по 500."""
+        from configs.ai_repo import AIRepo
+
+        env = environment.lower()
+        out: Dict[str, Any] = {}
+        async with AIRepo() as repo:
+            for kind in kinds:
+                stat = out.setdefault(kind, {"checked": 0, "written": 0})
+                after = 0
+                while True:
+                    rows = await repo.list_rm_page(env, kind, after, 500)
+                    if not rows:
+                        break
+                    after = rows[-1]["external_id"]
+                    stat["checked"] += len(rows)
+                    stat["written"] += await repo.save_rm_snapshots(
+                        env, kind, [(r["external_id"], r["ai_analysis"] or {}) for r in rows], source="seed")
+        return out
+
+    out = asyncio.run(_pulsed(run(), self.name, self.request.id))
+    logger.info(f"Срезы оценки, начальное заполнение ({environment}): {out}")
+    return out
+
+
+HISTORY_PORTION = 50   # закупок за один набор запросов к внешней БД при расчёте истории
+
+
+@celery_app.task(bind=True, name="rm_contracts_history_task", soft_time_limit=10500, time_limit=10800)
+def rm_contracts_history_task(self, environment: str, card_ids: List[int] = None, organisation_ids: List[int] = None,
+                              period_months: int = None, until: str = None,
+                              include_series: bool = False) -> Dict[str, Any]:
+    """История оценки закупок на даты их событий (этап 2 «анализа на дату», :meth:`ContractAnalyzer.history`).
+
+    Только код, без модели; результат закупок во внешней БД и у нас не меняется — ряд срезов пишется в
+    ``rm_snapshots`` (``source = history``) и заменяет прежний ряд закупки.
+
+    Args:
+        environment: Окружение.
+        card_ids: id карточек закупок.
+        organisation_ids: Организации — их закупки за период аналитики (как заказчика и как поставщика).
+        period_months: Период для организаций, месяцев (по умолчанию ``ORG_PERIOD_MONTHS``).
+        until: Последняя дата ряда ``ГГГГ-ММ-ДД``.
+        include_series: Вернуть ряды в ответе.
+
+    Returns:
+        Dict[str, Any]: ``summary`` (закупок, со срезами, без событий, ошибок, срезов записано) и ``results``.
+    """
+
+    async def run() -> List[Dict[str, Any]]:
+        """Закупки организаций → порции по :data:`HISTORY_PORTION`."""
+        from configs.ai_repo import AIRepo
+        from configs.http_client_manager import HTTPClientManager
+
+        async with HTTPClientManager(timeout=180.0) as mgr, AIRepo() as repo:
+            ids = [int(i) for i in card_ids or []]
+            if organisation_ids:
+                from risk_monitoring.org_analyzer import OrgAnalyzer
+
+                org = OrgAnalyzer(mgr, environment, repo, push_results=False, use_llm=False,
+                                  period_months=period_months)
+                ids += await org.contract_ids([int(i) for i in organisation_ids])
+            return await _history_ids(mgr, repo, environment, ids, until, include_series)
+
+    results = asyncio.run(_pulsed(run(), self.name, self.request.id))
+    summary = _history_summary(results)
+    logger.info(f"История оценки закупок ({environment}): {summary}")
+    return {"summary": summary, "results": results}
+
+
+@celery_app.task(bind=True, name="rm_orgs_history_task", soft_time_limit=10500, time_limit=10800)
+def rm_orgs_history_task(self, environment: str, organisation_ids: List[int], period_months: int = None,
+                         since: str = None, until: str = None, include_series: bool = False,
+                         with_contracts: bool = True) -> Dict[str, Any]:
+    """Аналитика организаций на конец каждого месяца (этап 4, :meth:`OrgAnalyzer.history`).
+
+    Сначала (``with_contracts``) — история закупок организаций, опубликованных с начала окна первой даты: профиль на
+    дату берёт балл и риски закупок из их ряда. Без модели; результаты во внешней БД и у нас не меняются — ряды
+    пишутся в ``rm_snapshots`` (``source = history``).
+
+    Args:
+        environment: Окружение.
+        organisation_ids: id организаций.
+        period_months: Период аналитики, месяцев (по умолчанию ``ORG_PERIOD_MONTHS``).
+        since: Первая дата ряда ``ГГГГ-ММ-ДД`` (по умолчанию — ``until`` минус период).
+        until: Последняя дата ряда (по умолчанию — сегодня).
+        include_series: Вернуть ряды в ответе.
+        with_contracts: Сначала пересчитать историю закупок организаций.
+
+    Returns:
+        Dict[str, Any]: ``contracts`` (итог истории закупок), ``results`` по организациям.
+    """
+
+    async def run() -> Dict[str, Any]:
+        """История закупок организаций, затем профили на даты."""
+        import math
+        from datetime import date
+
+        from configs import settings
+        from configs.ai_repo import AIRepo
+        from configs.http_client_manager import HTTPClientManager
+        from risk_monitoring import org_history as oh
+        from risk_monitoring.org_analyzer import OrgAnalyzer
+
+        months = int(period_months or settings.ORG_PERIOD_MONTHS)
+        until_d = date.fromisoformat(until) if until else date.today()
+        since_d = date.fromisoformat(since) if since else oh.window_start(until_d, months)
+        first_window = oh.window_start(oh.month_ends(since_d, until_d)[0], months)
+        out: Dict[str, Any] = {}
+        async with HTTPClientManager(timeout=180.0) as mgr, AIRepo() as repo:
+            if with_contracts:
+                # закупки с начала окна первой даты: период для выборки — от него до сегодня
+                span = max(months, math.ceil((date.today() - first_window).days / 30.44))
+                ids = await OrgAnalyzer(mgr, environment, repo, push_results=False, use_llm=False,
+                                        period_months=span).contract_ids([int(i) for i in organisation_ids])
+                out["contracts"] = _history_summary(await _history_ids(mgr, repo, environment, ids, until))
+            oa = OrgAnalyzer(mgr, environment, repo, push_results=False, use_llm=False, period_months=months)
+            out["results"] = await oa.history([int(i) for i in organisation_ids], since_d.isoformat(),
+                                              until_d.isoformat(), include_series=include_series)
+        return out
+
+    out = asyncio.run(_pulsed(run(), self.name, self.request.id))
+    logger.info(f"История организаций ({environment}): {out.get('contracts')}, организаций "
+                f"{len(out.get('results') or [])}")
+    return out
+
+
+async def _history_ids(mgr: Any, repo: Any, environment: str, ids: List[int], until: Optional[str] = None,
+                       include_series: bool = False) -> List[Dict[str, Any]]:
+    """История оценки закупок порциями по :data:`HISTORY_PORTION` (:meth:`ContractAnalyzer.history`)."""
+    from risk_monitoring.contract_analyzer import ContractAnalyzer
+
+    ids = list(dict.fromkeys(int(i) for i in ids))
+    analyzer = ContractAnalyzer(mgr, environment, repo, push_results=False, use_llm=False, analyze_documents=False)
+    out: List[Dict[str, Any]] = []
+    for i in range(0, len(ids), HISTORY_PORTION):
+        out += await analyzer.history(ids[i:i + HISTORY_PORTION], until=until, include_series=include_series)
+    return out
+
+
+def _history_summary(results: List[Dict[str, Any]]) -> Dict[str, int]:
+    """Итог расчёта истории: закупок, со срезами, без событий, ошибок, срезов записано."""
+    return {"contracts": len(results), "done": sum(1 for r in results if r.get("status") == "done"),
+            "no_events": sum(1 for r in results if r.get("status") == "no_events"),
+            "errors": sum(1 for r in results if r.get("status") in ("error", "not_found")),
+            "snapshots_written": sum(int(r.get("written") or 0) for r in results)}
+
+
+# ---------------------------------------------------------------- история всех закупок и ежедневное обновление
+HISTORY_RUN_KIND = "history_run"   # ai_rm_results: ход полного прохода истории (одна строка на окружение, id 0)
+
+
+def _history_wait(environment: str) -> Optional[int]:
+    """Пауза, если ежедневный прогон не доделан: история — фоновая работа, нагрузка на внешнюю БД ночью не нужна."""
+    from configs import settings
+
+    busy = asyncio.run(_daily_busy(environment))
+    if busy:
+        wait = int(getattr(settings, "DAILY_WAIT_OTHER_DATE_SEC", 600))
+        logger.info(f"История оценки: ежедневный прогон за {busy} не доделан — повтор через {wait} с")
+        return wait
+    return None
+
+
+@celery_app.task(bind=True, name="rm_history_all_task", soft_time_limit=10500, time_limit=10800, max_retries=None)
+def rm_history_all_task(self, environment: str, run_id: str, after_id: int = 0, until: str = None) -> Dict[str, Any]:
+    """Шаг полного прохода истории оценки по всем проанализированным закупкам (``ai_rm_results``, ``contract``).
+
+    Шаг берёт ``RM_HISTORY_ALL_PAGE`` закупок с id больше ``after_id``, считает их историю и ставит следующий шаг.
+    Ход прохода — строка ``ai_rm_results`` (``kind = history_run``, id 0): ``run_id``, ``after_id``, счётчики,
+    статус. Шаг чужого прохода (``run_id`` не совпадает — запущен новый) ничего не делает, поэтому повторный запуск
+    не даёт двух параллельных цепочек. Пока ежедневный прогон не доделан — ждёт.
+
+    Args:
+        environment: Окружение.
+        run_id: Идентификатор прохода.
+        after_id: Последний обработанный id закупки.
+        until: Последняя дата рядов.
+
+    Returns:
+        Dict[str, Any]: Итог шага или ``stale`` / ``done``.
+    """
+    wait = _history_wait(environment)
+    if wait:
+        raise self.retry(countdown=wait)
+    out = asyncio.run(_pulsed(_history_all_step(environment, run_id, after_id, until), self.name, self.request.id))
+    if out.get("status") == "running":
+        rm_history_all_task.apply_async(args=[environment, run_id, out["after_id"], until], queue="risk_monitoring",
+                                        countdown=2)
+    logger.info(f"История оценки, полный проход {run_id}: {out}")
+    return out
+
+
+async def _history_all_step(environment: str, run_id: str, after_id: int, until: Optional[str]) -> Dict[str, Any]:
+    """Тело шага :func:`rm_history_all_task`: страница закупок → история → ход прохода.
+
+    Returns:
+        Dict[str, Any]: ``running`` + ``after_id`` (нужен следующий шаг), ``done`` или ``stale``.
+    """
+    from configs import settings
+    from configs.ai_repo import AIRepo
+    from configs.http_client_manager import HTTPClientManager
+
+    env = environment.lower()
+    async with HTTPClientManager(timeout=180.0) as mgr, AIRepo() as repo:
+        state = ((await repo.get_rm_results(env, HISTORY_RUN_KIND, [0])).get(0) or {}).get("ai_analysis") or {}
+        if state.get("run_id") != run_id or state.get("status") != "running":
+            return {"status": "stale", "run_id": run_id}
+        rows = await repo.list_rm_page(env, "contract", int(after_id), int(settings.RM_HISTORY_ALL_PAGE))
+        if not rows:
+            state.update(status="done", finished_at=_now_iso(), pipeline={"status": "completed"})
+            await repo.save_rm_result(env, HISTORY_RUN_KIND, 0, state, False)
+            return {"status": "done", **state.get("totals", {})}
+        ids = [int(r["external_id"]) for r in rows]
+        try:
+            summary = _history_summary(await _history_ids(mgr, repo, environment, ids, until))
+        except Exception as e:  # noqa: BLE001 — страница пропускается, проход продолжается
+            logger.warning(f"История оценки, страница после {after_id}: {type(e).__name__}: {e}")
+            summary = {"contracts": len(ids), "errors": len(ids)}
+        totals = state.setdefault("totals", {})
+        for k, v in summary.items():
+            totals[k] = int(totals.get(k) or 0) + int(v or 0)
+        state.update(after_id=ids[-1], updated_at=_now_iso())
+        await repo.save_rm_result(env, HISTORY_RUN_KIND, 0, state, False)
+        return {"status": "running", "after_id": ids[-1], "page": summary}
+
+
+def _now_iso() -> str:
+    """Текущий момент (локальное время, как analyzed_at)."""
+    from risk_monitoring import passport
+
+    return passport.now_iso()
+
+
+async def start_history_all(environment: str, until: Optional[str] = None, restart: bool = False) -> Dict[str, Any]:
+    """Запуск полного прохода истории (эндпоинт): идущий проход не перезапускается без ``restart``; ``restart``
+    начинает заново с первой закупки (шаги прежнего прохода останавливаются сами).
+
+    Returns:
+        Dict[str, Any]: Ход прохода (``run_id``, ``status``, ``after_id``, ``totals``) и ``started`` — запущен ли сейчас.
+    """
+    import uuid
+
+    from configs.ai_repo import AIRepo
+
+    env = environment.lower()
+    async with AIRepo() as repo:
+        state = ((await repo.get_rm_results(env, HISTORY_RUN_KIND, [0])).get(0) or {}).get("ai_analysis") or {}
+        if state.get("status") == "running" and not restart:
+            return {**state, "started": False}
+        state = {"run_id": uuid.uuid4().hex[:12], "status": "running", "after_id": 0, "until": until,
+                 "started_at": _now_iso(), "totals": {}, "pipeline": {"status": "running"}}
+        await repo.save_rm_result(env, HISTORY_RUN_KIND, 0, state, False)
+    rm_history_all_task.apply_async(args=[environment, state["run_id"], 0, until], queue="risk_monitoring")
+    return {**state, "started": True}
+
+
+async def history_all_state(environment: str) -> Dict[str, Any]:
+    """Ход полного прохода истории (пусто — не запускался)."""
+    from configs.ai_repo import AIRepo
+
+    async with AIRepo() as repo:
+        return ((await repo.get_rm_results(environment.lower(), HISTORY_RUN_KIND, [0])).get(0) or {}).get(
+            "ai_analysis") or {}
+
+
+@celery_app.task(bind=True, name="rm_history_refresh_task", soft_time_limit=10500, time_limit=10800, max_retries=None)
+def rm_history_refresh_task(self, environment: str = None, hours: int = None) -> Dict[str, Any]:
+    """Страховка истории раз в сутки: закупки, результат которых сохранён за последние ``hours`` часов, а ряд с тех
+    пор не пересобран (:meth:`AIRepo.stale_history_ids`).
+
+    Обычно ряд пересобирается сразу после этапа закупок ежедневного прогона (``RM_HISTORY_AFTER_DAILY``); сюда
+    попадают закупки, для которых задача не встала, проанализированные через API и пересчитанные по решениям
+    аналитиков. Без модели; ждёт, пока ежедневный прогон не доделан.
+
+    Args:
+        environment: Окружение (по умолчанию ``DAILY_ENVIRONMENT``).
+        hours: Окно (по умолчанию ``RM_HISTORY_REFRESH_LOOKBACK_HOURS``).
+
+    Returns:
+        Dict[str, Any]: Итог (``contracts``, ``done``, ``snapshots_written`` …).
+    """
+    from configs import settings
+
+    if not getattr(settings, "RM_HISTORY_REFRESH_ENABLED", False):
+        return {"skipped": "RM_HISTORY_REFRESH_ENABLED = False"}
+    environment = environment or settings.DAILY_ENVIRONMENT
+    wait = _history_wait(environment)
+    if wait:
+        raise self.retry(countdown=wait)
+    hours = int(hours or settings.RM_HISTORY_REFRESH_LOOKBACK_HOURS)
+
+    async def run() -> Dict[str, Any]:
+        """Недавно пересчитанные закупки → история."""
+        from configs.ai_repo import AIRepo
+        from configs.http_client_manager import HTTPClientManager
+
+        async with HTTPClientManager(timeout=180.0) as mgr, AIRepo() as repo:
+            ids = await repo.stale_history_ids(environment.lower(), hours)
+            if not ids:
+                return {"contracts": 0}
+            return _history_summary(await _history_ids(mgr, repo, environment, ids))
+
+    out = asyncio.run(_pulsed(run(), self.name, self.request.id))
+    logger.info(f"История оценки, обновление за {hours} ч ({environment}): {out}")
+    return out
+
+
+# ---------------------------------------------------------------- пересборка закупок после пересчёта правил портала
+RULES_SYNC_KIND = "rules_sync"   # ai_rm_results: время расчёта правил, по которому закупка уже пересобрана
+
+
+@celery_app.task(bind=True, name="rm_rules_recalc_task", soft_time_limit=3300, time_limit=3600)
+def rm_rules_recalc_task(self, environment: str = None, push: bool = None, portion: int = None,
+                         manual: bool = False) -> Dict[str, Any]:
+    """Пересборка закупок, у которых сработавшие правила портала не совпадают с учтёнными в их результате (30.11.2026).
+
+    Значения правил (``risk_monitoring_evaluation_results``) считает портал: на проде — каждую ночь у всех закупок, на
+    стейдже — вручную (19.11 массовый пересчёт оставил 1488 закупок со старым баллом). Время расчёта меняется и без
+    изменения значений, поэтому задача идёт по отпечатку значений (MD5) и отметке сервиса (``ai_rm_results``,
+    ``kind = rules_sync``):
+
+    1. отпечаток совпал с отметкой — пропуск;
+    2. не совпал или отметки нет — сверка: сработавшие показатели против рисков правил в результате закупки
+       (``rule:<показатель>`` в доказательствах, в т. ч. снятых аналитиком). Совпали — только новая отметка, без
+       пересборки; не совпали — закупка пересобирается (не больше ``portion`` за запуск, остальные — в следующих).
+
+    Пока ежедневный прогон не доделан — запуск пропускается.
+
+    С 30.11.2026 по расписанию выключена (``RM_RULES_RECALC_ENABLED = False``): ежедневный анализ запускается после
+    пересчёта правил порталом, и закупки дня собираются по свежим значениям. Ручной запуск (``manual``,
+    ``POST /risk-monitoring/rules/recalc``) — для разового выравнивания: закупки, собранные до пересчёта правил
+    (19.11 на стейдже — 1488), смена формул правил на портале. Ручной запуск идёт порциями, пока есть расходящиеся
+    закупки, но не дольше ``RM_RULES_RECALC_MANUAL_SEC``.
+
+    Args:
+        environment: Окружение (по умолчанию ``DAILY_ENVIRONMENT``).
+        push: Записывать во внешнюю БД (по умолчанию ``DAILY_PUSH``).
+        portion: Закупок к пересборке за запуск (по умолчанию ``RM_RULES_RECALC_PORTION``).
+        manual: Ручной запуск — без выключателя, до исчерпания или предела времени.
+
+    Returns:
+        Dict[str, Any]: ``checked`` (сверено), ``consistent`` (совпали), ``stale`` (расходятся), ``processed``,
+        ``done``, ``unchanged``, ``errors``, ``left`` (ждут сверки в следующих запусках).
+    """
+    from configs import settings
+
+    if not manual and not getattr(settings, "RM_RULES_RECALC_ENABLED", False):
+        return {"skipped": "RM_RULES_RECALC_ENABLED = False"}
+    environment = environment or settings.DAILY_ENVIRONMENT
+    push = settings.DAILY_PUSH if push is None else push
+    portion = int(portion or settings.RM_RULES_RECALC_PORTION)
+    busy = asyncio.run(_daily_busy(environment))
+    if busy:
+        return {"skipped": f"ежедневный прогон за {busy} не доделан"}
+
+    async def run() -> Dict[str, Any]:
+        """Один запуск; ручной — порциями, пока есть что сверять и пересобирать, в пределах времени."""
+        import time
+
+        budget = float(getattr(settings, "RM_RULES_RECALC_MANUAL_SEC", 3000)) if manual else 0.0
+        started, total = time.monotonic(), {}
+        while True:
+            out = await _rules_recalc(environment, push, portion)
+            for k, v in out.items():
+                total[k] = (total.get(k, 0) + v) if isinstance(v, int) and k != "left" else v
+            if not manual or out.get("skipped") or (not out.get("processed") and not out.get("left")) \
+                    or time.monotonic() - started > budget:
+                return total
+
+    out = asyncio.run(_pulsed(run(), self.name, self.request.id))
+    logger.info(f"Пересборка закупок после пересчёта правил ({environment}{', вручную' if manual else ''}): {out}")
+    return out
+
+
+def rules_unmarked(rows: List[Dict[str, Any]], marks: Dict[int, Dict[str, Any]]) -> List[int]:
+    """Закупки, у которых отпечаток значений правил не совпадает с отметкой сервиса (или её нет), по id.
+
+    Args:
+        rows: ``card_id``, ``digest`` (``rules_digest.sql``).
+        marks: Отметки ``id → {ai_analysis: {digest}}``.
+
+    Returns:
+        List[int]: id закупок к сверке.
+    """
+    out = []
+    for r in rows:
+        if r.get("card_id") is None:
+            continue
+        mark = ((marks.get(int(r["card_id"])) or {}).get("ai_analysis") or {}).get("digest")
+        if str(r.get("digest") or "") != str(mark or ""):
+            out.append(int(r["card_id"]))
+    return sorted(set(out))
+
+
+def rules_fired(values: Any) -> set:
+    """Сработавшие показатели, которые дают риск каталога (как :func:`contract_package.rule_values_risks`)."""
+    import json as _json
+
+    from risk_monitoring import contract_package as cp
+
+    if isinstance(values, str):
+        try:
+            values = _json.loads(values)
+        except ValueError:
+            return set()
+    out = set()
+    for key, v in (values or {}).items():
+        x = 1.0 if v is True else cp.num(v)
+        if key in cp.INDICATOR_TO_CODE and x and x > 0:
+            out.add(key)
+    return out
+
+
+def rules_in_result(*srcs: Any) -> set:
+    """Показатели правил, учтённые в результате закупки: источники доказательств ``rule:<показатель>``."""
+    import json as _json
+
+    out = set()
+    for s in srcs:
+        if isinstance(s, str):
+            try:
+                s = _json.loads(s)
+            except ValueError:
+                continue
+        stack = list(s or []) if isinstance(s, list) else []
+        while stack:   # JSON_EXTRACT с [*] даёт плоский список; на всякий случай — и вложенные
+            x = stack.pop()
+            if isinstance(x, list):
+                stack.extend(x)
+            elif isinstance(x, str) and x.startswith("rule:"):
+                out.add(x[5:])
+    return out
+
+
+async def _rules_recalc(environment: str, push: bool, portion: int) -> Dict[str, Any]:
+    """Тело :func:`rm_rules_recalc_task` (одна задача за раз — блокировка в Postgres)."""
+    from configs import settings
+    from configs.ai_repo import AIRepo
+    from configs.http_client_manager import HTTPClientManager
+    from risk_monitoring.contract_analyzer import ContractAnalyzer
+
+    env = environment.lower()
+    check_limit = int(getattr(settings, "RM_RULES_CHECK_LIMIT", 5000))
+    async with HTTPClientManager(timeout=180.0) as mgr, AIRepo() as repo:
+        async with repo.advisory_lock(f"rm_rules_recalc:{env}") as got:
+            if not got:
+                return {"skipped": "идёт другой запуск"}
+            ca = ContractAnalyzer(mgr, environment, repo, push_results=push, use_llm=True, analyze_documents=False)
+            rows = await ca._query("rules_digest.sql")
+            ids = [int(r["card_id"]) for r in rows if r.get("card_id") is not None]
+            marks = await repo.get_rm_results(env, RULES_SYNC_KIND, ids)
+            todo = rules_unmarked(rows, marks)
+            check, left = todo[:check_limit], len(todo) - min(len(todo), check_limit)
+            consistent, stale, digests = [], [], {}
+            for i in range(0, len(check), 500):
+                for r in await ca._query("rules_check.sql", ids=check[i:i + 500]):
+                    cid = int(r["card_id"])
+                    digests[cid] = r.get("digest")
+                    if rules_fired(r.get("rule_values")) == rules_in_result(r.get("srcs"), r.get("rejected_srcs")):
+                        consistent.append(cid)
+                    else:
+                        stale.append(cid)
+
+            def mark(cid: int, result: str) -> tuple:
+                """Отметка: отпечаток значений, с которыми закупка сверена или собрана."""
+                return (cid, {"digest": digests.get(cid), "result": result, "pipeline": {"status": "completed"}},
+                        False, None)
+
+            await repo.save_rm_results(env, RULES_SYNC_KIND, [mark(c, "consistent") for c in consistent])
+            out = {"checked": len(check), "consistent": len(consistent), "stale": len(stale), "left": left,
+                   "processed": 0}
+            batch = stale[:portion]
+            if not batch:
+                return out
+            res = await ca.analyze_ids(batch)
+            by_status: Dict[str, int] = {}
+            marked = []
+            for r in res:
+                st = r.get("status") or "?"
+                by_status[st] = by_status.get(st, 0) + 1
+                if st in ("done", "unchanged", "not_found"):
+                    marked.append(mark(int(r["card_id"]), st))   # ошибка — повтор в следующий запуск
+            await repo.save_rm_results(env, RULES_SYNC_KIND, marked)
+            out.update(processed=len(batch), done=by_status.get("done", 0), unchanged=by_status.get("unchanged", 0),
+                       errors=by_status.get("error", 0))
+            return out
+
+
 @celery_app.task(bind=True, name="rm_decisions_task", soft_time_limit=600, time_limit=660)
 def rm_decisions_task(self, environment: str = None, push: bool = None, minutes: int = None,
                       contract_ids: List[int] = None) -> Dict[str, Any]:
@@ -678,9 +1186,14 @@ def rm_period_task(self, environment: str = None, kinds: List[str] = None, perio
 
 
 async def _daily_run(environment: str, export_date: str, force: bool, push: bool, use_llm: bool,
-                     stages: List[str] = None) -> Dict[str, Any]:
-    """Прогон за дату с защитой от повтора: готовая сводка возвращается без пересчёта (кроме ``force``),
-    идущий прогон второй раз не запускается."""
+                     stages: List[str] = None, refresh: bool = False) -> Dict[str, Any]:
+    """Прогон за дату с защитой от повтора: готовая сводка возвращается без пересчёта (кроме ``force`` и
+    ``refresh`` — дозагрузки за обработанную дату), идущий прогон второй раз не запускается.
+
+    ``refresh`` отличается от ``force`` только тем, что не требует режима отладки: в обоих случаях уже
+    проанализированные документы повторно не анализируются (берутся только новые), закупки без изменений входа
+    пропускаются, сводка за дату собирается заново по всем документам даты."""
+    rerun = force or refresh
     from configs.ai_repo import AIRepo
     from configs.http_client_manager import HTTPClientManager
     from risk_monitoring import daily
@@ -689,7 +1202,7 @@ async def _daily_run(environment: str, export_date: str, force: bool, push: bool
     async with HTTPClientManager(timeout=180.0) as mgr, AIRepo() as repo:
         env = environment.lower()
         stored = (await repo.get_rm_results(env, daily.KIND, [daily.run_key(d)])).get(daily.run_key(d))
-        if not force and daily.completed(stored):
+        if not rerun and daily.completed(stored):
             logger.info(f"Ежедневный прогон {d} ({env}) уже выполнен — повтор не нужен")
             return {"status": "already_done", "date": d, "summary": stored["ai_analysis"]}
         # и с force: два прогона одной даты параллельно делят документы и перезаписывают сводку друг друга
@@ -703,7 +1216,7 @@ async def _daily_run(environment: str, export_date: str, force: bool, push: bool
                 logger.info(f"Ежедневный прогон {d} ({env}) уже идёт в другом процессе — второй не запускается")
                 return {"status": "already_running", "date": d}
             stored = (await repo.get_rm_results(env, daily.KIND, [daily.run_key(d)])).get(daily.run_key(d))
-            if not force and daily.completed(stored):
+            if not rerun and daily.completed(stored):
                 # первый запуск закончил прогон, пока второй ждал в очереди
                 return {"status": "already_done", "date": d, "summary": stored["ai_analysis"]}
             # одна дата за раз (DAILY_ONE_DATE_AT_A_TIME): 14–15.11.2026 прогоны за 13.11 и 14.11 шли параллельно
@@ -858,7 +1371,8 @@ def _outcome(out: Any) -> str:
 
 @celery_app.task(bind=True, name="rm_daily_task", soft_time_limit=13500, time_limit=14100)
 def rm_daily_task(self, environment: str, export_date: str, force: bool = False, push: bool = None,
-                  use_llm: bool = True, stages: List[str] = None, chain: int = 0) -> Dict[str, Any]:
+                  use_llm: bool = True, stages: List[str] = None, chain: int = 0,
+                  refresh: bool = False) -> Dict[str, Any]:
     """Ежедневный прогон за дату выгрузки (S0–S4) и сводка (``risk_monitoring.daily``).
 
     Args:
@@ -869,6 +1383,8 @@ def rm_daily_task(self, environment: str, export_date: str, force: bool = False,
         use_llm: Резюме пишет модель.
         stages: Этапы (по умолчанию все).
         chain: Номер автоматического продолжения (``partial`` / ``failed`` доделываются сами, см. :func:`_continue`).
+        refresh: Дозагрузка за обработанную дату: прогон и при готовой сводке (новые документы, затронутые закупки,
+            сводка); без режима отладки. Продолжения такого прогона — обычные (сводка уже не готова).
 
     Returns:
         Dict[str, Any]: ``status`` (``done`` / ``already_done`` / ``already_running``), ``date``, ``summary``.
@@ -885,8 +1401,10 @@ def rm_daily_task(self, environment: str, export_date: str, force: bool = False,
         # запросу — готовую с тех пор сводку не пересобираем (21.10.2026: лишние прогоны за 2026-07-03)
         logger.info(f"rm_daily_task[{self.request.id}]: повторная доставка — force не применяется")
         force = False
+    if refresh and (self.request.delivery_info or {}).get("redelivered"):
+        refresh = False   # то же для дозагрузки: готовая с тех пор сводка уже учла её документы
     try:
-        out = asyncio.run(_pulsed(_daily_run(environment, export_date, force, push, use_llm, stages),
+        out = asyncio.run(_pulsed(_daily_run(environment, export_date, force, push, use_llm, stages, refresh),
                                   self.name, self.request.id))
     except BaseException as e:
         # прогон упал или снят по лимиту времени (failed уже сохранён в DailyRun.run) — повтор позже

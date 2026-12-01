@@ -1052,7 +1052,7 @@ def build_contract_analysis(*, card: Dict[str, Any], files: Sequence[Dict[str, A
                             statuses: Dict[Tuple[int, str], int], previous_score: Optional[float] = None,
                             settings: Any = None, supplier_counts: Optional[Dict[str, int]] = None,
                             rnp: Sequence[Dict[str, Any]] = (),
-                            checks: Sequence[Dict[str, Any]] = ()) -> Dict[str, Any]:
+                            checks: Sequence[Dict[str, Any]] = (), on: Optional[date] = None) -> Dict[str, Any]:
     """Собирает ``ai_analysis`` закупки/контракта без модели (резюме добавляет анализатор).
 
     Args:
@@ -1068,6 +1068,8 @@ def build_contract_analysis(*, card: Dict[str, Any], files: Sequence[Dict[str, A
             списке проверки с нарушениями.
         previous_score: Прошлый балл.
         settings: Модуль ``configs.settings`` (пороги).
+        on: Дата оценки (анализ на дату, :mod:`risk_monitoring.as_of`): «сегодня» для исполнения и реестров, если
+            даты контракта нет. ``None`` — сегодня, как в обычном анализе.
 
     Returns:
         Dict[str, Any]: ``passport``, ``package``, ``registry``, ``events``, ``risks``, ``profile``, ``total_risk``,
@@ -1080,8 +1082,8 @@ def build_contract_analysis(*, card: Dict[str, Any], files: Sequence[Dict[str, A
     fz = p["fz"]
     comp = completeness(p, files)
     cons = consistency(p, files, settings.CONSISTENCY_TOLERANCE)
-    matches = registry_matches(black, p["supplier"], as_date(p["dates"]["contract"]))
-    rnp_found = rnp_matches(rnp, p["supplier"], as_date(p["dates"]["contract"]))
+    matches = registry_matches(black, p["supplier"], as_date(p["dates"]["contract"]) or on)
+    rnp_found = rnp_matches(rnp, p["supplier"], as_date(p["dates"]["contract"]) or on)
     # наложенные состояния — с проверками контрольных органов и РНП (их нет при сборке паспорта)
     from risk_monitoring import purchase_status
 
@@ -1096,7 +1098,7 @@ def build_contract_analysis(*, card: Dict[str, Any], files: Sequence[Dict[str, A
     fav = favourite_supplier(p, supplier_counts, settings)
     from risk_monitoring import control_checks, purchase_profiles
 
-    execution = purchase_profiles.execution_profile(dataset)
+    execution = purchase_profiles.execution_profile(dataset, on)
     risks = passport.merge_risks(
         rule_values_risks(values), f_risks, event_risks(xmls), registry_risks(matches), rnp_risks(rnp_found), dataset_risks(p),
         favourite_risks(p, fav), purchase_profiles.execution_risks(execution, settings),

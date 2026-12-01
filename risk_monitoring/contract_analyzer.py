@@ -422,6 +422,128 @@ class ContractAnalyzer:
             await self._save_internal(cid, ai, result["pushed"], result.get("push_error"))
         return result
 
+    # ------------------------------------------------------------------ история оценки на даты (этап 2, 30.11.2026)
+    async def history(self, card_ids: List[int], until: Optional[str] = None, save: bool = True,
+                      include_series: bool = False) -> List[Dict[str, Any]]:
+        """Оценка закупок на даты их событий ЕИС — ряд срезов (:mod:`risk_monitoring.as_of`, :mod:`snapshots`).
+
+        Для каждой даты события закупка собирается заново только из того, что было известно к концу дня
+        (:func:`as_of.inputs_on`); затухание рисков считается на эту дату, дата первого выявления риска переносится
+        из предыдущей даты ряда. Без модели: резюме не пишется, перепроверка правил моделью берётся из текущего
+        результата. Результат закупки во внешней БД и у нас (``ai_rm_results``) **не меняется**: ряд пишется только в
+        ``rm_snapshots`` (``source = history``), прежний ряд закупки заменяется.
+
+        Args:
+            card_ids: id карточек.
+            until: Последняя дата ряда ``ГГГГ-ММ-ДД`` (по умолчанию — все события).
+            save: Записать ряд в ``rm_snapshots``.
+            include_series: Вернуть ряд в ответе.
+
+        Returns:
+            List[Dict[str, Any]]: По закупке: ``card_id``, ``status`` (``done`` / ``no_events`` / ``not_found`` /
+            ``error``), ``dates``, ``written``, ``first`` и ``last`` (дата, балл, зона), ``series`` по запросу.
+        """
+        from datetime import date as _date
+
+        ids = list(dict.fromkeys(int(i) for i in card_ids))
+        until_d = _date.fromisoformat(until) if until else None
+        progress.subject(f"История оценки закупок ({len(ids)})")
+        async with progress.step("чтение закупок, файлов, XML, правил и реестров"):
+            data = await self._load(ids)
+        by = self._group(data)
+        self.previous = await self._internal("contract", ids)   # текущий результат — для перепроверки правил
+        await self._load_checks()
+        statuses: Dict[Tuple[int, str], int] = {}
+        for s in data["statuses"]:
+            try:
+                statuses[(int(s["file_id"]), s["rule_id"])] = int(s["status"])
+            except (TypeError, ValueError):
+                continue
+        from risk_monitoring import risk_decisions
+
+        self.decisions = risk_decisions.group_rows(data.get("decisions") or [])
+        black_by_inn: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for b in data["black"]:
+            black_by_inn[str(b.get("inn") or "").strip()].append(b)
+        rnp_by_inn: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for e in data.get("rnp") or []:
+            rnp_by_inn[str(e.get("inn") or "").strip()].append(e)
+        out: List[Dict[str, Any]] = []
+        for cid in ids:
+            if cid not in by:
+                out.append({"card_id": cid, "status": "not_found"})
+                continue
+            try:
+                out.append(await self._history_card(by[cid], statuses, black_by_inn, rnp_by_inn, until_d, save,
+                                                    include_series))
+            except Exception as e:  # noqa: BLE001 — сбой одной закупки не останавливает остальные
+                logger.error(f"История оценки закупки {cid}: {e}", exc_info=True)
+                out.append({"card_id": cid, "status": "error", "error": f"{type(e).__name__}: {e}"})
+        return out
+
+    async def _history_card(self, item: Dict[str, Any], statuses: Dict[Tuple[int, str], int],
+                            black_by_inn: Dict[str, List[Dict[str, Any]]], rnp_by_inn: Dict[str, List[Dict[str, Any]]],
+                            until: Optional[Any], save: bool, include_series: bool) -> Dict[str, Any]:
+        """Ряд срезов одной закупки по датам её событий (:meth:`history`)."""
+        from datetime import datetime as _dt, time as _time, timezone as _tz
+
+        from risk_monitoring import as_of, snapshots
+        from risk_monitoring import rule_exclusions as rx
+
+        cid = int(item["card"]["id"])
+        progress.subject(f"История закупки {cid}")
+        dates = as_of.xml_dates(item["xmls"], until)
+        if not dates:
+            return {"card_id": cid, "status": "no_events", "dates": 0, "written": 0}
+        texts: Optional[Dict[int, str]] = None
+        if cp.absence_claims(item["files"]):
+            texts = await self._texts(item["files"])
+        current = ((getattr(self, "previous", {}) or {}).get(cid) or {}).get("ai_analysis") or {}
+        stored_checks = current.get("rule_checks") or {}
+        prev: Dict[str, Any] = {}
+        series: List[Dict[str, Any]] = []
+        for d in dates:
+            inp = as_of.inputs_on(item, d, getattr(self, "checks", None) or [])
+            ds = inp["card"]["dataset"]
+            inn = str((ds.get("supplier") or {}).get("post_inn") or "").strip()
+            if texts:
+                cp.drop_absence_contradicted(inp["files"], texts, statuses)
+            built = cp.build_contract_analysis(card=inp["card"], files=inp["files"], xmls=inp["xmls"],
+                                               values=inp["values"], black=black_by_inn.get(inn, []) if inn else [],
+                                               statuses=statuses, previous_score=(prev.get("profile") or {}).get("score"),
+                                               supplier_counts=None, rnp=rnp_by_inn.get(inn, []) if inn else [],
+                                               checks=inp["checks"], on=d)
+            built.pop("input_hash", None)
+            # перепроверка правил: по полям паспорта — кодом, найденное моделью — из текущего результата
+            checks = {**stored_checks, **rx.data_checks(inp["values"], built.get("passport"))}
+            if checks and settings.RULE_EXCLUSION_CHECK_ENABLED:
+                rx.apply_checks(built["risks"], checks, settings)
+            end_of_day = _dt.combine(d, _time(23, 59, 59), tzinfo=_tz.utc)
+            self._dynamics(built, {"card": inp["card"], "files": inp["files"], "values": inp["values"]}, prev,
+                           now=end_of_day)
+            ai_like = {**built, "analyzed_at": d.isoformat(),
+                       "pipeline": {"status": "completed", "schema_version": cp.SCHEMA_VERSION,
+                                    "catalog_version": risk_catalog.CATALOG_VERSION}}
+            snap = snapshots.contract_snapshot(ai_like)
+            if snap is not None:
+                snap.update(as_of=d.isoformat(), source="history", approximations=inp["approximations"],
+                            removed_sections=inp["removed"], files=len(inp["files"]), xml=len(inp["xmls"]))
+                series.append(snap)
+            prev = built
+        written = 0
+        if save and self.repo is not None and hasattr(self.repo, "replace_history_snapshots"):
+            written = await self.repo.replace_history_snapshots(self.env, "contract", cid, series,
+                                                                float(settings.RM_SNAPSHOT_MIN_SCORE_DELTA))
+        brief = lambda s: {"as_of": s["as_of"], "score": s["score"], "zone": s["zone"]}  # noqa: E731
+        res = {"card_id": cid, "status": "done", "dates": len(dates), "written": written,
+               "first": brief(series[0]) if series else None, "last": brief(series[-1]) if series else None}
+        if include_series:
+            res["series"] = [{k: s.get(k) for k in ("as_of", "score", "zone", "stage", "risk_codes", "risk_weights",
+                                                    "files", "xml",
+                                                    "removed_sections", "approximations")} for s in series]
+        progress.note(f"история: дат {len(dates)}, срезов записано {written}")
+        return res
+
     async def _load_checks(self) -> None:
         """Внеплановые проверки контрольных органов за ``CHECK_LOOKBACK_DAYS`` (``checks_recent.sql``) и проверки
         текущего прогона (``extra_checks`` — ещё не записанные во внешнюю БД). Один запрос на запуск анализатора;
@@ -506,7 +628,8 @@ class ContractAnalyzer:
             built["rule_checks"] = checks
         return checks
 
-    def _dynamics(self, built: Dict[str, Any], item: Dict[str, Any], prev_ai: Dict[str, Any]) -> None:
+    def _dynamics(self, built: Dict[str, Any], item: Dict[str, Any], prev_ai: Dict[str, Any],
+                  now: Optional[Any] = None) -> None:
         """Динамика риска (концепция 10.10, 10.14, 10.15, 11.7): затухание, пересчёт балла, события риска,
         индекс доверия и приоритет проверки — в ``built``.
 
@@ -514,6 +637,7 @@ class ContractAnalyzer:
             built: Результат ``build_contract_analysis`` (меняется на месте).
             item: Входные данные закупки (``files``, ``values``).
             prev_ai: Прошлый ``ai_analysis`` закупки из нашего хранилища (пусто — первая оценка).
+            now: Момент расчёта затухания (анализ на дату — конец дня даты; ``None`` — сейчас).
         """
         from risk_monitoring import risk_decisions
         from risk_monitoring import risk_dynamics as rd
@@ -527,7 +651,7 @@ class ContractAnalyzer:
         for r in built["risks"]:
             if r.get("rule_id") in confirmed:
                 r["analyst_confirmed"] = True
-        rd.apply_decay(built["risks"], prev, settings.RISK_HALF_LIFE_DAYS)
+        rd.apply_decay(built["risks"], prev, settings.RISK_HALF_LIFE_DAYS, now)
         if settings.COMPOSITE_RISKS_ENABLED:
             from risk_monitoring import composite_risks as cr
 

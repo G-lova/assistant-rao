@@ -33,6 +33,7 @@ from src.subject_detector import SubjectDetector
 from src.violations_reporter import ViolationsReporter
 from tasks import evaluate_documents_task, expert_publications_task, generate_summary_opinion_task
 from risk_monitoring.router import router as risk_monitoring_router
+from configs.admin_router import router as admin_router
 
 # Глобальный экземпляр (настраивается под вашу нагрузку)
 http_manager = HTTPClientManager(timeout=120.0, limit=50)
@@ -72,6 +73,8 @@ app.add_middleware(APIKeyMiddleware)
 
 # Риск-мониторинг: новые эндпоинты /risk-monitoring/* (существующие эндпоинты не меняются)
 app.include_router(risk_monitoring_router)
+# Служебные: миграции базы сервиса через API (на проде скрипты в контейнере запускает только девопс), 30.11.2026
+app.include_router(admin_router)
 
 setup_logging()
 logger = get_logger(__name__)

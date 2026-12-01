@@ -1151,6 +1151,7 @@ class DailyRun:
             return None, self._counts(res)
 
         await self._stage("contracts", contracts)
+        self._schedule_history(changed)
         contract_ai = await self._internal("contract", card_ids)
         monitored_orgs = sorted({int(c["organisation_id"]) for c in cards.values()
                                  if c.get("organisation_id") is not None
@@ -1228,6 +1229,22 @@ class DailyRun:
         logger.info(f"Ежедневный прогон {d}: {json.dumps(summary['scope'], ensure_ascii=False)}; "
                     f"этапы {json.dumps(self.stages, ensure_ascii=False, default=str)}")
         return summary
+
+    def _schedule_history(self, card_ids: List[int]) -> None:
+        """История оценки на даты (``rm_snapshots``, ``source = history``) пересчитанных закупок — отдельной задачей
+        сразу после этапа закупок (``RM_HISTORY_AFTER_DAILY``): новые и опоздавшие документы меняют ряд задним
+        числом. Только код, без модели; прогон её не ждёт. Сбой постановки не мешает прогону — ряд догонит
+        ежедневное обновление (``rm_history_refresh_task``)."""
+        if not card_ids or not getattr(settings, "RM_HISTORY_AFTER_DAILY", False):
+            return
+        try:
+            from risk_monitoring.tasks import rm_contracts_history_task
+
+            rm_contracts_history_task.apply_async(args=[self.environment], kwargs={"card_ids": sorted(set(card_ids))},
+                                                  queue="risk_monitoring")
+            progress.note(f"история оценки: поставлена для закупок {len(set(card_ids))}")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"История оценки после прогона не поставлена: {type(e).__name__}: {e}")
 
     def orgs_deferred(self) -> Optional[str]:
         """Отложить ли заказчиков, поставщиков и текст сводки моделью до последнего запуска за дату.
