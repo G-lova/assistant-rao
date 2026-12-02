@@ -236,3 +236,45 @@ class CpElectronicContractTest(unittest.TestCase):
         f = {"id": 1, "file_name": "Электронный контракт.xml", "detected_type": "docContractDoWorkFiles",
              "finances": raw["finances"]}
         self.assertEqual(cp.consistency({"contract_price": 74969666.67, "stage": "execution"}, [f]), [])
+
+
+class ModifiedContractConsistencyTest(unittest.TestCase):
+    """02.12.2026: цена контракта после доп. соглашений не сверяется с документом в первоначальной редакции."""
+
+    def test_modified_skipped(self):
+        """Изменённый контракт (карточка или событие CON-004) — без DOC-009; неизменённый — расхождение есть."""
+        from risk_monitoring import contract_package as cp
+
+        files = [{"id": 1, "file_name": "Электронный контракт.xml", "detected_type": "docContractPostTovarFiles",
+                  "finances": [{"kind": "contract_price", "value": 148122.4,
+                                "context": "Цена контракта (XML: contractPriceInfo)"}]}]
+        p = {"contract_price": 162934.64, "nmck": None, "stage": "execution", "modification": None}
+        self.assertEqual(len(cp.consistency(p, files)), 1)
+        self.assertEqual(cp.consistency(p, files, modified=True), [])
+        self.assertTrue(cp.contract_modified({"modification": {"code": "012"}}))
+        self.assertTrue(cp.contract_modified({}, [{"event": '{"code": "CON-004"}'}]))
+        self.assertFalse(cp.contract_modified({}, [{"event": '{"code": "CON-001"}'}]))
+
+
+class OtherContractConsistencyTest(unittest.TestCase):
+    """02.12.2026, закупка 321: документ расторгнутого первого контракта не сверяется с ценой второго."""
+
+    def test_other_contract_skipped(self):
+        """Файл XML первого контракта — без DOC-009; файл XML текущего контракта — расхождение есть."""
+        from risk_monitoring import contract_package as cp
+
+        def f(fid, xml_id, value):
+            return {"id": fid, "file_name": "Электронный контракт.xml", "detected_type": "docContractDoWorkFiles",
+                    "xml_source_id": xml_id,
+                    "finances": [{"kind": "contract_price", "value": value,
+                                  "context": "Цена контракта (XML: contractPriceInfo)"}]}
+
+        files = [f(255895, 10, 4417443.0), f(765968, 20, 5000000.0)]
+        xmls = [{"id": 10, "contract_number": "1770409751326000005"},
+                {"id": 20, "contract_number": "1770409751326000023"}]
+        p = {"contract_price": 5144364, "nmck": None, "stage": "terminated", "modification": None,
+             "contract_number": "1770409751326000023"}
+        other = cp.other_contract_files(p, files, xmls)
+        self.assertEqual(other, {255895})
+        out = cp.consistency(p, files, other_contract=other)
+        self.assertEqual([d["file_id"] for c in out for d in c["documents"]], [765968])
