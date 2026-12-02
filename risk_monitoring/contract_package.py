@@ -818,8 +818,35 @@ def contract_modified(p: Dict[str, Any], xmls: Sequence[Dict[str, Any]] = ()) ->
     return False
 
 
+def other_contract_files(p: Dict[str, Any], files: Sequence[Dict[str, Any]],
+                         xmls: Sequence[Dict[str, Any]] = ()) -> set:
+    """Файлы, приложенные к XML другого контракта той же закупки (``xml_source_id`` → ``contract_number`` XML не
+    совпадает с текущим реестровым номером контракта карточки).
+
+    Закупка 321 (стейдж, 02.12.2026): первый контракт (1770409751326000005, 4 417 443 ₽) расторгнут, заключён второй
+    (…0023, 5 144 364 ₽); карточка хранит второй, а «Электронный контракт.xml» первого давал ложный DOC-009.
+    """
+    current = str(p.get("contract_number") or "").strip()
+    # сравниваются только реестровые номера (19–25 цифр): номер «01-ЭА/Б-2026» в другом поле не значит «другой
+    # контракт», и все документы выпали бы из сверки
+    reg = re.compile(r"\d{19,25}")
+    if not reg.fullmatch(current):
+        return set()
+    by_xml = {int(x["id"]): str(x.get("contract_number") or "").strip() for x in xmls or [] if x.get("id") is not None}
+    out = set()
+    for f in files or []:
+        src = f.get("xml_source_id")
+        try:
+            num = by_xml.get(int(src)) if src is not None else None
+        except (TypeError, ValueError):
+            num = None
+        if num and reg.fullmatch(num) and num != current and f.get("id") is not None:
+            out.add(int(f["id"]))
+    return out
+
+
 def consistency(p: Dict[str, Any], files: Sequence[Dict[str, Any]], tolerance: float = 0.01,
-                modified: bool = False) -> List[Dict[str, Any]]:
+                modified: bool = False, other_contract: Iterable[int] = ()) -> List[Dict[str, Any]]:
     """Сверка сумм документов с ЕИС: цена контракта (контракт / проект) и НМЦК (обоснование НМЦК).
 
     Расхождение — если ни одна сумма документа нужного контекста не совпадает с ЕИС с точностью ``tolerance``.
@@ -827,6 +854,8 @@ def consistency(p: Dict[str, Any], files: Sequence[Dict[str, Any]], tolerance: f
     Цена контракта не сверяется, если контракт изменялся (``modified``): в ЕИС — цена после доп. соглашений, а
     «Электронный контракт.xml» и другие документы контракта — в редакции на дату заключения. Стейдж 02.12.2026:
     1011 ложных DOC-009 у изменённых контрактов (148 122,40 в документе против 162 934,64 в ЕИС после +10 %).
+    Документы другого контракта той же закупки (``other_contract``: расторгнутого первого контракта) с ценой
+    текущего контракта тоже не сверяются.
 
     Returns:
         List[Dict[str, Any]]: ``field``, ``eis``, ``documents`` (``file_id``, ``values``), ``issue``.
@@ -839,6 +868,8 @@ def consistency(p: Dict[str, Any], files: Sequence[Dict[str, Any]], tolerance: f
             continue
         for f in files:
             if f.get("superseded_by") or f.get("detected_type") not in types:
+                continue
+            if field == "contract_price" and f.get("id") is not None and int(f["id"]) in set(other_contract):
                 continue
             # проект контракта до торгов содержит НМЦК, а не цену контракта — сверяем его только с НМЦК
             if field == "contract_price" and f.get("detected_type") == "docProjContractFiles" and p.get("stage") == "notice":
@@ -1097,7 +1128,8 @@ def build_contract_analysis(*, card: Dict[str, Any], files: Sequence[Dict[str, A
     p = build_passport(card, dataset, files, xmls)
     fz = p["fz"]
     comp = completeness(p, files)
-    cons = consistency(p, files, settings.CONSISTENCY_TOLERANCE, contract_modified(p, xmls))
+    cons = consistency(p, files, settings.CONSISTENCY_TOLERANCE, contract_modified(p, xmls),
+                       other_contract_files(p, files, xmls))
     matches = registry_matches(black, p["supplier"], as_date(p["dates"]["contract"]) or on)
     rnp_found = rnp_matches(rnp, p["supplier"], as_date(p["dates"]["contract"]) or on)
     # наложенные состояния — с проверками контрольных органов и РНП (их нет при сборке паспорта)
