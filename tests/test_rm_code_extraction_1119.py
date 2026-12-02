@@ -236,3 +236,21 @@ class CpElectronicContractTest(unittest.TestCase):
         f = {"id": 1, "file_name": "Электронный контракт.xml", "detected_type": "docContractDoWorkFiles",
              "finances": raw["finances"]}
         self.assertEqual(cp.consistency({"contract_price": 74969666.67, "stage": "execution"}, [f]), [])
+
+
+class ModifiedContractConsistencyTest(unittest.TestCase):
+    """02.12.2026: цена контракта после доп. соглашений не сверяется с документом в первоначальной редакции."""
+
+    def test_modified_skipped(self):
+        """Изменённый контракт (карточка или событие CON-004) — без DOC-009; неизменённый — расхождение есть."""
+        from risk_monitoring import contract_package as cp
+
+        files = [{"id": 1, "file_name": "Электронный контракт.xml", "detected_type": "docContractPostTovarFiles",
+                  "finances": [{"kind": "contract_price", "value": 148122.4,
+                                "context": "Цена контракта (XML: contractPriceInfo)"}]}]
+        p = {"contract_price": 162934.64, "nmck": None, "stage": "execution", "modification": None}
+        self.assertEqual(len(cp.consistency(p, files)), 1)
+        self.assertEqual(cp.consistency(p, files, modified=True), [])
+        self.assertTrue(cp.contract_modified({"modification": {"code": "012"}}))
+        self.assertTrue(cp.contract_modified({}, [{"event": '{"code": "CON-004"}'}]))
+        self.assertFalse(cp.contract_modified({}, [{"event": '{"code": "CON-001"}'}]))

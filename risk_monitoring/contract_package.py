@@ -31,7 +31,7 @@ SCHEMA_VERSION = "rm-contract-1"
 # 13.11.2026 findings-3: цитата на каждую находку (до 100), одна цитата — одна находка;
 # 30.11.2026 findings-4: сверка с ЕИС без «цен» прежнего разбора XML по тегам price / amount (ложный DOC-009) —
 # закупка с такими файлами пересобирается при следующем анализе без force
-RESULT_FORMAT = "findings-4"
+RESULT_FORMAT = "findings-5"   # 5 — сверка цены контракта без изменённых доп. соглашениями контрактов (02.12.2026)
 
 # Показатель внешней системы → код каталога (FIN-003 ↔ pz_p5 …)
 INDICATOR_TO_CODE: Dict[str, str] = {
@@ -807,10 +807,26 @@ def _amounts_ctx(finances: Any, ctx_re: "re.Pattern", exclude_re: Optional["re.P
     return out
 
 
-def consistency(p: Dict[str, Any], files: Sequence[Dict[str, Any]], tolerance: float = 0.01) -> List[Dict[str, Any]]:
+def contract_modified(p: Dict[str, Any], xmls: Sequence[Dict[str, Any]] = ()) -> bool:
+    """Контракт изменялся после заключения: основание изменения в карточке (``modification``) или событие ЕИС
+    «Дополнительное соглашение к контракту» (CON-004)."""
+    if p.get("modification"):
+        return True
+    for x in xmls or []:
+        if (as_json(x.get("event")) or {}).get("code") == "CON-004":
+            return True
+    return False
+
+
+def consistency(p: Dict[str, Any], files: Sequence[Dict[str, Any]], tolerance: float = 0.01,
+                modified: bool = False) -> List[Dict[str, Any]]:
     """Сверка сумм документов с ЕИС: цена контракта (контракт / проект) и НМЦК (обоснование НМЦК).
 
     Расхождение — если ни одна сумма документа нужного контекста не совпадает с ЕИС с точностью ``tolerance``.
+
+    Цена контракта не сверяется, если контракт изменялся (``modified``): в ЕИС — цена после доп. соглашений, а
+    «Электронный контракт.xml» и другие документы контракта — в редакции на дату заключения. Стейдж 02.12.2026:
+    1011 ложных DOC-009 у изменённых контрактов (148 122,40 в документе против 162 934,64 в ЕИС после +10 %).
 
     Returns:
         List[Dict[str, Any]]: ``field``, ``eis``, ``documents`` (``file_id``, ``values``), ``issue``.
@@ -819,7 +835,7 @@ def consistency(p: Dict[str, Any], files: Sequence[Dict[str, Any]], tolerance: f
               ("nmck", "НМЦК", p.get("nmck"), NMCK_DOC_TYPES, NMCK_CTX_RE, None)]
     out = []
     for field, label, eis, types, ctx_re, excl in checks:
-        if not eis:
+        if not eis or (field == "contract_price" and modified):
             continue
         for f in files:
             if f.get("superseded_by") or f.get("detected_type") not in types:
@@ -1081,7 +1097,7 @@ def build_contract_analysis(*, card: Dict[str, Any], files: Sequence[Dict[str, A
     p = build_passport(card, dataset, files, xmls)
     fz = p["fz"]
     comp = completeness(p, files)
-    cons = consistency(p, files, settings.CONSISTENCY_TOLERANCE)
+    cons = consistency(p, files, settings.CONSISTENCY_TOLERANCE, contract_modified(p, xmls))
     matches = registry_matches(black, p["supplier"], as_date(p["dates"]["contract"]) or on)
     rnp_found = rnp_matches(rnp, p["supplier"], as_date(p["dates"]["contract"]) or on)
     # наложенные состояния — с проверками контрольных органов и РНП (их нет при сборке паспорта)
