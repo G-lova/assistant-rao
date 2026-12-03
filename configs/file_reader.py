@@ -20,7 +20,7 @@ from bs4 import BeautifulSoup
 from defusedxml import ElementTree as ET
 from docx import Document
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 from pptx import Presentation
 from pdf2image import convert_from_path
 
@@ -422,6 +422,33 @@ def safe_member_path(name: str, output_dir: str) -> str:
         rel = f"{stem}({n}){ext}"
         n += 1
     return rel
+
+
+def docx_row_texts(row) -> List[str]:
+    """Тексты ячеек строки таблицы DOCX.
+
+    Обычно — ``row.cells`` python-docx: вертикально объединённая ячейка (``w:vMerge``) повторяется в каждой строке
+    объединения. На испорченном объединении (продолжение без начала, ссылка на саму себя) python-docx уходит в
+    бесконечную рекурсию ``iter_tc_cells → _tc_above`` (03.12.2026, «приложение № 2 к контракту.docx» — файл не
+    читался целиком). Тогда тексты берутся прямо из XML ячеек строки (``w:tc`` → ``w:t``), без разворачивания
+    объединений: текст объединённой ячейки — один раз, в первой строке.
+
+    Args:
+        row: ``docx.table._Row``.
+
+    Returns:
+        List[str]: Тексты ячеек по порядку.
+    """
+    try:
+        return [cell.text for cell in row.cells]
+    except RecursionError:
+        from docx.oxml.ns import qn
+
+        texts = []
+        for tc in row._tr.findall(qn("w:tc")):
+            paras = ["".join(t.text or "" for t in p.iter(qn("w:t"))) for p in tc.iter(qn("w:p"))]
+            texts.append("\n".join(paras))
+        return texts
 
 
 def is_archive_junk(relative_name: str) -> bool:
@@ -898,9 +925,9 @@ class FileReader:
                         result.append(para.text)
                 for table in doc.tables:
                     for row in table.rows:
-                        for cell in row.cells:
-                            if cell.text.strip():
-                                result.append(cell.text)
+                        for text in docx_row_texts(row):
+                            if text.strip():
+                                result.append(text)
 
                 image_texts = []
                 doc_zip = await asyncio.to_thread(zipfile.ZipFile, file_path)
