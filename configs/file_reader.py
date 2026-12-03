@@ -451,6 +451,63 @@ def docx_row_texts(row) -> List[str]:
         return texts
 
 
+# Сигнатуры архивов по расширению (tar без сигнатуры в начале — не проверяется)
+_ARCHIVE_MAGIC = {
+    ".zip": (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"),
+    ".rar": (b"Rar!\x1a\x07",),
+    ".7z": (b"7z\xbc\xaf\x27\x1c",),
+    ".gz": (b"\x1f\x8b",), ".tgz": (b"\x1f\x8b",), ".tar.gz": (b"\x1f\x8b",),
+    ".bz2": (b"BZh",), ".tbz2": (b"BZh",), ".tar.bz2": (b"BZh",),
+    ".xz": (b"\xfd7zXZ\x00",), ".txz": (b"\xfd7zXZ\x00",), ".tar.xz": (b"\xfd7zXZ\x00",),
+}
+
+
+def _zip_kind(path: str) -> str:
+    """Zip-контейнер по составу: ``.docx`` / ``.xlsx`` / ``.pptx`` или обычный ``.zip``."""
+    try:
+        with zipfile.ZipFile(path) as zf:
+            names = zf.namelist()
+    except zipfile.BadZipFile:
+        return ".zip"
+    for prefix, kind in (("word/", ".docx"), ("xl/", ".xlsx"), ("ppt/", ".pptx")):
+        if any(n.startswith(prefix) for n in names):
+            return kind
+    return ".zip"
+
+
+def zip_open(archive: "zipfile.ZipFile", archive_path: str, info: "zipfile.ZipInfo"):
+    """Открывает запись zip, даже если имя в оглавлении и в локальном заголовке записаны по-разному.
+
+    Некоторые архиваторы пишут имя в оглавлении в одной кодировке, а в заголовке записи — в другой; zipfile тогда
+    отказывается открывать запись («File name in directory … and header … differ», 03.12.2026, «Контракт № 918-ОЭК-25-КР
+    плюс лок. сметы.zip» — архив не читался целиком). Данные записи при этом целы: имя для сверки берётся из
+    локального заголовка.
+
+    Args:
+        archive: Открытый архив.
+        archive_path: Путь к архиву (чтение локального заголовка).
+        info: Запись.
+
+    Returns:
+        Файловый объект записи.
+    """
+    import struct
+
+    try:
+        return archive.open(info)
+    except zipfile.BadZipFile as e:
+        if "differ" not in str(e):
+            raise
+    with open(archive_path, "rb") as f:
+        f.seek(info.header_offset)
+        header = struct.unpack(zipfile.structFileHeader, f.read(zipfile.sizeFileHeader))
+        raw = f.read(header[zipfile._FH_FILENAME_LENGTH])
+    flags = header[zipfile._FH_GENERAL_PURPOSE_FLAG_BITS]
+    info.orig_filename = raw.decode("utf-8" if flags & 0x800 else (archive.metadata_encoding or "cp437"),
+                                    errors="replace")
+    return archive.open(info)
+
+
 def is_archive_junk(relative_name: str) -> bool:
     """Служебный файл архива: ``~$*.docx`` (файл-владелец открытого документа Word, 162 байта — LibreOffice и
     python-docx его не открывают), ``._*`` и ``__MACOSX`` (macOS), ``Thumbs.db``, ``.DS_Store``, ``desktop.ini``."""
@@ -998,7 +1055,11 @@ class FileReader:
                     for info in archive.infolist():
                         if not info.is_dir():
                             name = info.filename if info.flag_bits & 0x800 else zip_name(info.filename)
-                            _save(name, lambda i=info: archive.open(i))
+                            try:
+                                _save(name, lambda i=info: zip_open(archive, archive_path, i))
+                            except Exception as e:  # noqa: BLE001 — одна запись не должна ронять весь архив
+                                logger.warning(f"Архив {os.path.basename(archive_path)}: запись «{name}» не "
+                                               f"извлечена: {type(e).__name__}: {e}")
 
             elif ext == ".rar":
                 with rarfile.RarFile(archive_path) as archive:
@@ -1362,6 +1423,22 @@ class FileReader:
         """
         ext = self.get_extension(original_filename)
         logger.info(f"Чтение файла: {original_filename} (расширение: {ext})")
+        if is_archive_junk(os.path.basename(original_filename or "")):
+            # 03.12.2026: «~$явка Капица 25 .docx» (0 КБ) загружен как документ — это файл-владелец открытого
+            # документа Word, текста в нём нет; LibreOffice и python-docx его не открывают
+            raise BrokenFile(f"служебный файл «{original_filename}» (файл-владелец Word/Excel), не документ")
+        if ext in _ARCHIVE_MAGIC:
+            real = await self._real_archive_type(file_path, ext)
+            if real != ext:
+                # «Приложение № 6 к контракту.zip» — не zip, «Сметы … .rar» — не rar (03.12.2026): читаем по формату
+                logger.info(f"Файл {original_filename}: расширение {ext}, а по содержимому {real} — читаем как {real}")
+                new_path = file_path + real
+                shutil.copy2(file_path, new_path)
+                try:
+                    return await self.read_file(new_path, os.path.splitext(original_filename or "file")[0] + real)
+                finally:
+                    if os.path.exists(new_path):
+                        os.unlink(new_path)
 
         try:
             # Нет расширения, .bin или незнакомое расширение — определяем настоящий тип по содержимому
@@ -1482,6 +1559,39 @@ class FileReader:
         if text.startswith("<?xml"):
             return ".html" if "<html" in text[:1500] else ".xml"
         return None
+
+    async def _real_archive_type(self, file_path: str, ext: str) -> str:
+        """Настоящий формат файла с расширением архива (по сигнатуре).
+
+        Args:
+            file_path: Путь к файлу.
+            ext: Расширение из имени (ключ ``_ARCHIVE_MAGIC``).
+
+        Returns:
+            str: ``ext``, если сигнатура совпадает; иначе расширение настоящего формата (``.rar``, ``.pdf``,
+            ``.docx`` …).
+
+        Raises:
+            BrokenFile: Содержимое не похоже ни на архив, ни на документ (повреждён или не тот файл).
+        """
+        def head_bytes() -> bytes:
+            with open(file_path, "rb") as f:
+                return f.read(16)
+
+        head = await asyncio.to_thread(head_bytes)
+        if any(head.startswith(m) for m in _ARCHIVE_MAGIC[ext]):
+            return ext
+        for real, magics in _ARCHIVE_MAGIC.items():      # архив другого формата (rar под именем .zip и т. п.)
+            if not real.startswith(".tar") and real not in (".tgz", ".tbz2", ".txz") and \
+                    any(head.startswith(m) for m in magics):
+                if real == ".zip":                       # zip внутри может оказаться docx/xlsx
+                    return await asyncio.to_thread(_zip_kind, file_path)
+                return real
+        if head.startswith(b"%PDF"):
+            return ".pdf"
+        if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):   # OLE: .doc / .xls
+            return ".doc"
+        raise BrokenFile(f"файл не является архивом {ext} (начало: {head[:8]!r})")
 
     async def detect_binary_file_type(self, file_path: str) -> str:
         """

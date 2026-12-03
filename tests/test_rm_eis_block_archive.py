@@ -313,3 +313,60 @@ class DocxRecursionTest(unittest.TestCase):
         with mock.patch.object(_Row, "cells", property(boom)):
             self.assertEqual(module.docx_row_texts(rows[0]), ["Наименование", "Количество"])
             self.assertEqual(module.docx_row_texts(rows[1]), ["Гелий марки А", "40"])
+
+
+class WrongArchiveTest(unittest.TestCase):
+    """Прод, 03.12.2026: zip с разными именами в оглавлении и заголовке, «.zip» не zip, «.rar» не rar, «~$….docx»."""
+
+    def reader(self):
+        from tests.stubs import stubbed_import
+
+        with stubbed_import("configs.file_reader") as module:
+            r = module.FileReader.__new__(module.FileReader)
+            r.archive_limits = None
+            return module, r
+
+    def test_header_name_differs(self):
+        module, _ = self.reader()
+        path = os.path.join(tempfile.mkdtemp(), "a.zip")
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("smeta.xlsx", b"data")
+        raw = open(path, "rb").read()
+        first = raw.index(b"smeta.xlsx")                     # локальный заголовок — первым
+        raw = raw[:first] + b"SMETA.xlsx" + raw[first + 10:]  # в заголовке другое имя, в оглавлении прежнее
+        open(path, "wb").write(raw)
+        with zipfile.ZipFile(path) as zf:
+            info = zf.infolist()[0]
+            with self.assertRaises(zipfile.BadZipFile):
+                zf.open(info)
+            with module.zip_open(zf, path, info) as f:
+                self.assertEqual(f.read(), b"data")
+
+    def test_extension_lies(self):
+        module, r = self.reader()
+        BrokenFile = module.BrokenFile   # класс из загруженного (с заглушками) модуля
+        d = tempfile.mkdtemp()
+        pdf = os.path.join(d, "x")
+        open(pdf, "wb").write(b"%PDF-1.4 ...")
+        seen = []
+
+        async def read_pdf(path, name):
+            seen.append(name)
+            return "текст PDF"
+
+        r.read_pdf_file = read_pdf
+        self.assertEqual(asyncio.run(r.read_file(pdf, "Приложение № 6 к контракту.zip")), "текст PDF")
+        self.assertEqual(seen, ["Приложение № 6 к контракту.pdf"])
+        junk = os.path.join(d, "y")
+        open(junk, "wb").write(b"\x00\x01garbage")
+        with self.assertRaises(BrokenFile):
+            asyncio.run(r.read_file(junk, "Сметы ук 7.rar"))
+
+    def test_owner_file(self):
+        module, r = self.reader()
+        BrokenFile = module.BrokenFile
+        p = os.path.join(tempfile.mkdtemp(), "z")
+        open(p, "wb").write(b"")
+        with self.assertRaises(BrokenFile) as cm:
+            asyncio.run(r.read_file(p, "~$явка Капица 25 .docx"))
+        self.assertIn("служебный", str(cm.exception))
