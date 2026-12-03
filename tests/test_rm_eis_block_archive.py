@@ -287,3 +287,29 @@ class NotTextAndOcrLimitTest(unittest.TestCase):
         self.assertIn("лл. 1-3 Общие данные.dwg", text)
         self.assertTrue(module.is_readable_name("а.docx"))
         self.assertFalse(module.is_readable_name("а.dwg"))
+
+
+class DocxRecursionTest(unittest.TestCase):
+    """Прод, 03.12.2026: «приложение № 2 к контракту.docx» — RecursionError в python-docx (row.cells, vMerge)."""
+
+    def test_row_texts_fallback(self):
+        import docx
+        from docx.table import _Row
+
+        from tests.stubs import stubbed_import
+
+        with stubbed_import("configs.file_reader") as module:
+            pass
+        d = docx.Document()
+        t = d.add_table(rows=2, cols=2)
+        t.cell(0, 0).text, t.cell(0, 1).text = "Наименование", "Количество"
+        t.cell(1, 0).text, t.cell(1, 1).text = "Гелий марки А", "40"
+        rows = list(t.rows)
+        self.assertEqual(module.docx_row_texts(rows[1]), ["Гелий марки А", "40"])
+
+        def boom(self):
+            raise RecursionError("maximum recursion depth exceeded")
+
+        with mock.patch.object(_Row, "cells", property(boom)):
+            self.assertEqual(module.docx_row_texts(rows[0]), ["Наименование", "Количество"])
+            self.assertEqual(module.docx_row_texts(rows[1]), ["Гелий марки А", "40"])
