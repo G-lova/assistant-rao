@@ -27,6 +27,7 @@ from pdf2image import convert_from_path
 from configs.logger import get_logger
 from configs.rate_limiter import llm_rate_limiter
 from evaluate_documents.ocr import OCRProcessor
+from configs.text_clean import clean_surrogates  # текст без суррогатов (UTF-8, хеш, БД)
 from configs.file_errors import BrokenFile  # повреждённый файл (лёгкий модуль: его ловит анализ файлов РМ)
 
 
@@ -506,6 +507,7 @@ def zip_open(archive: "zipfile.ZipFile", archive_path: str, info: "zipfile.ZipIn
     info.orig_filename = raw.decode("utf-8" if flags & 0x800 else (archive.metadata_encoding or "cp437"),
                                     errors="replace")
     return archive.open(info)
+
 
 
 def is_archive_junk(relative_name: str) -> bool:
@@ -1042,8 +1044,13 @@ class FileReader:
                 return
             dst = os.path.join(output_dir, rel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            with open_member() as src, open(dst, "wb") as out:
-                shutil.copyfileobj(src, out)
+            try:
+                with open_member() as src, open(dst, "wb") as out:
+                    shutil.copyfileobj(src, out)
+            except BaseException:
+                if os.path.exists(dst):
+                    os.unlink(dst)   # недописанный файл (запись продолжается в отсутствующем томе) не читаем
+                raise
             original = name.replace("\\", "/").lstrip("/")
             if rel.replace(os.sep, "/") != original:
                 renamed[rel] = original
@@ -1065,7 +1072,14 @@ class FileReader:
                 with rarfile.RarFile(archive_path) as archive:
                     for info in archive.infolist():
                         if not info.is_dir():
-                            _save(info.filename, lambda i=info: archive.open(i))
+                            try:
+                                _save(info.filename, lambda i=info: archive.open(i))
+                            except Exception as e:  # noqa: BLE001
+                                # 04.12.2026 «… (ПД).part1.rar» без следующих томов: запись, продолжающаяся во
+                                # втором томе, обрывалась («Failed the read enough data») и падал весь архив
+                                logger.warning(f"Архив {os.path.basename(archive_path)}: запись «{info.filename}» "
+                                               f"не извлечена (нет следующего тома или запись повреждена): "
+                                               f"{type(e).__name__}: {e}")
 
             elif ext == ".7z":
                 with py7zr.SevenZipFile(archive_path, "r") as archive:
@@ -1406,6 +1420,19 @@ class FileReader:
 
 
     async def read_file(self, file_path: str, original_filename: str = None) -> str:
+        """Текст файла (:meth:`_read_file_raw`) без суррогатных символов (:func:`clean_surrogates`).
+
+        Args:
+            file_path: Путь к файлу на диске.
+            original_filename: Оригинальное имя файла (по нему определяется расширение).
+
+        Returns:
+            str: Извлечённый текст.
+        """
+        text = await self._read_file_raw(file_path, original_filename)
+        return clean_surrogates(text) if isinstance(text, str) else text
+
+    async def _read_file_raw(self, file_path: str, original_filename: str = None) -> str:
         """
         Читает файл и извлекает текстовое содержимое с улучшенной обработкой бинарных файлов
 
