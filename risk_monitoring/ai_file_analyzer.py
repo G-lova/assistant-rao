@@ -1352,6 +1352,22 @@ class AIFileAnalyzer:
             ai["superseded_by"] = lk["superseded_by"]
 
     async def _read_text(self, path: str, file_name: str, ext: str) -> Optional[str]:
+        """Текст файла (:meth:`_read_text_raw`) без суррогатных символов — иначе он не кодируется в UTF-8 (хеш, БД).
+
+        Args:
+            path: Путь к скачанному файлу.
+            file_name: Имя файла.
+            ext: Расширение.
+
+        Returns:
+            Optional[str]: Текст.
+        """
+        from configs.text_clean import clean_surrogates
+
+        text = await self._read_text_raw(path, file_name, ext)
+        return clean_surrogates(text) if isinstance(text, str) else text
+
+    async def _read_text_raw(self, path: str, file_name: str, ext: str) -> Optional[str]:
         """Текст файла: для PDF — текстовый слой и OCR только страниц-сканов (``pdf_text``), иначе ``FileReader``.
 
         Args:

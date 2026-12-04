@@ -370,3 +370,59 @@ class WrongArchiveTest(unittest.TestCase):
         with self.assertRaises(BrokenFile) as cm:
             asyncio.run(r.read_file(p, "~$явка Капица 25 .docx"))
         self.assertIn("служебный", str(cm.exception))
+
+
+class SurrogatesAndVolumesTest(unittest.TestCase):
+    """Прод, 04.12.2026: суррогаты в тексте PDF (983434) и «… (ПД).part1.rar» без следующих томов."""
+
+    def test_clean_surrogates(self):
+        from configs.text_clean import clean_surrogates
+
+        pair = "формула 𝐀 и x"          # 𝐀 «половинками»
+        self.assertEqual(clean_surrogates(pair), "формула 𝐀 и x")
+        lone = "до \ud835 после"
+        out = clean_surrogates(lone)
+        out.encode("utf-8")                         # кодируется
+        self.assertIn("до", out)
+        self.assertIn("после", out)
+        self.assertEqual(clean_surrogates("обычный"), "обычный")
+
+    def test_broken_member_skipped(self):
+        """Сбой одной записи rar — предупреждение, остальные извлекаются, недописанный файл удаляется."""
+        from tests.stubs import stubbed_import
+
+        with stubbed_import("configs.file_reader") as module:
+            r = module.FileReader.__new__(module.FileReader)
+        import io
+
+        class Info:
+            def __init__(self, name):
+                self.filename = name
+
+            def is_dir(self):
+                return False
+
+        class Broken(io.BytesIO):
+            def read(self, *a):
+                raise module.rarfile.BadRarFile("Failed the read enough data: req=65536 got=6499")
+
+        class Rar:
+            def __init__(self, path):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def infolist(self):
+                return [Info("ПД/Том 1.pdf"), Info("ПД/Том 2.pdf")]
+
+            def open(self, info):
+                return io.BytesIO(b"%PDF ok") if info.filename.endswith("1.pdf") else Broken(b"")
+
+        out = tempfile.mkdtemp()
+        with mock.patch.object(module.rarfile, "RarFile", Rar):
+            asyncio.run(r.extract_archive("/tmp/x.part1.rar", ".rar", out))
+        self.assertEqual(sorted(os.listdir(os.path.join(out, "ПД"))), ["Том 1.pdf"])
