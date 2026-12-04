@@ -254,6 +254,8 @@ NOT_IN_SCORE_REASONS = {
     "post_award_document": "документ после заключения контракта (контракт, доп. соглашение): риски документации "
                            "закупки — товарный знак, требования к участникам и товару — в нём не ищутся",
     "same_quote": "та же цитата уже учтена в более сильном риске другого кода",
+    "fine_by_scale": "штраф поставщика указан фиксированной суммой в процентах от цены контракта (этапа), и ставка "
+                     "соответствует диапазону цены по шкале Правил, утв. ПП РФ № 1042 (п. 3, для СМП и СОНО — п. 4)",
 }
 
 
@@ -358,6 +360,89 @@ def drop_security_within_law(risks: List[Dict[str, Any]], p: Dict[str, Any], con
         if r.get("rule_id") == "FIN-007":
             _not_counted(dropped, r, "security_within_law")
             continue
+        out.append(r)
+    return out
+
+
+# ------------------------------------------------------------------ штрафы по шкале ПП РФ № 1042 (04.12.2026)
+# Шкала штрафа поставщика «за каждый факт неисполнения или ненадлежащего исполнения» (кроме просрочки):
+# (верхняя граница цены контракта (этапа) включительно, руб.; ставка, %). Нижняя граница — предыдущая строка.
+FINE_SCALE_P3 = ((3e6, 10.0), (50e6, 5.0), (100e6, 1.0), (500e6, 0.5), (1e9, 0.4), (2e9, 0.3), (5e9, 0.25),
+                 (10e9, 0.2), (float("inf"), 0.1))
+# п. 4 Правил: контракт по закупке среди СМП и СОНО (ч. 3 ст. 30 44-ФЗ)
+FINE_SCALE_P4 = ((3e6, 3.0), (10e6, 2.0), (20e6, 1.0))
+# коды модели про размер штрафов, которые снимаются, если все цитаты — штрафы по шкале
+FINE_SCALE_CODES = {"FIN-016"}
+
+_NUM = r"\d{1,3}(?:[   ]\d{3})+|\d+"
+# «5 (Пять) % от стоимости этапа: 1 475 000 (Один миллион …) рублей 00 копеек»
+_FINE_RE = re.compile(
+    r"(?P<pct>\d+(?:[.,]\d+)?)\s*(?:\([^)]{0,40}\)\s*)?(?:%|процент\w*)"
+    r"[^%:;]{0,80}?(?:цен\w*|стоимост\w*)\s+(?:(?:этапа|контракта|договора)\b[^:;\d]{0,40}?)"
+    r"[:\-–—=]?\s*(?:составляет\s*|составит\s*)?"
+    r"(?P<rub>" + _NUM + r")(?:[.,](?P<kop1>\d{2}))?\s*(?:\([^)]{0,200}\)\s*)?(?:руб\w*|₽)"
+    r"(?:\s*(?P<kop2>\d{2})\s*коп\w*)?",
+    re.IGNORECASE)
+
+
+def _rate_by_scale(base: float, scale: Sequence[Tuple[float, float]]) -> Optional[float]:
+    """Ставка штрафа по шкале для цены контракта (этапа) ``base``; ``None`` — цена вне шкалы (п. 4 — до 20 млн)."""
+    for upper, rate in scale:
+        if base <= upper:
+            return rate
+    return None
+
+
+def fine_by_scale(text: str) -> Optional[List[Dict[str, Any]]]:
+    """Штрафы «N % от цены контракта (этапа): сумма» из текста и их соответствие шкале ПП РФ № 1042.
+
+    Контракт № 06-ОК/Б-2026 (04.12.2026): «I этап штраф составит 5 (Пять) % от стоимости этапа: 1 475 000 … рублей
+    00 копеек». Модель (FIN-016) решила, что по ПП № 1042 штраф нельзя указывать в процентах. Правила требуют
+    фиксированную сумму, которая **рассчитывается** в процентах от цены контракта (этапа) по шкале п. 3: этап
+    29,5 млн руб. — диапазон 3–50 млн, 5 % — верно.
+
+    Цена этапа восстанавливается из суммы и ставки (сумма ÷ ставка) и сверяется с диапазоном ставки по п. 3, а для
+    контрактов с СМП и СОНО — по п. 4 (по тексту одной цитаты не понять, какой пункт применяется, поэтому
+    подходит любой).
+
+    Args:
+        text: Цитата из документа.
+
+    Returns:
+        Optional[List[Dict[str, Any]]]: По штрафу ``pct``, ``amount``, ``base`` (цена контракта (этапа)), ``ok``
+        (ставка по шкале); ``None`` — штрафов «процент + сумма» в тексте нет.
+    """
+    out = []
+    for m in _FINE_RE.finditer(text or ""):
+        pct = float(m.group("pct").replace(",", "."))
+        rub = re.sub(r"\D", "", m.group("rub"))
+        kop = m.group("kop1") or m.group("kop2") or "0"
+        amount = int(rub) + int(kop) / 100
+        if pct <= 0 or amount <= 0:
+            continue
+        base = amount * 100 / pct
+        ok = any(r is not None and abs(r - pct) < 1e-9
+                 for r in (_rate_by_scale(base, FINE_SCALE_P3), _rate_by_scale(base, FINE_SCALE_P4)))
+        out.append({"pct": pct, "amount": round(amount, 2), "base": round(base, 2), "ok": ok})
+    return out or None
+
+
+def drop_fine_by_scale(risks: List[Dict[str, Any]], confirmed: set,
+                       dropped: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+    """FIN-016 модели не учитывается, если каждая его цитата — штраф «N % от цены контракта (этапа): сумма» и
+    ставка соответствует шкале ПП РФ № 1042 (:func:`fine_by_scale`).
+
+    Риск остаётся, если хоть одна цитата о другом (пени, штраф заказчика, ставка вне шкалы, нет суммы) или риск
+    подтверждён аналитиком.
+    """
+    out = []
+    for r in risks:
+        if r.get("rule_id") in FINE_SCALE_CODES and r["rule_id"] not in confirmed:
+            frags = [e.get("fragment") for e in r.get("evidence") or [] if isinstance(e, dict) and e.get("fragment")]
+            checks = [fine_by_scale(f) for f in frags]
+            if frags and all(c and all(x["ok"] for x in c) for c in checks):
+                _not_counted(dropped, r, "fine_by_scale")
+                continue
         out.append(r)
     return out
 
@@ -1139,6 +1224,7 @@ def build_contract_analysis(*, card: Dict[str, Any], files: Sequence[Dict[str, A
     dropped: List[Dict[str, Any]] = []
     f_risks, confirmed = file_risks(files, statuses, dropped)
     f_risks = drop_security_within_law(f_risks, p, confirmed, dropped)
+    f_risks = drop_fine_by_scale(f_risks, confirmed, dropped)
     file_ids = {int(f["id"]) for f in files if f.get("id") is not None}
     rejected = {code for (fid, code), st in statuses.items() if st == REJECTED_STATUS and fid in file_ids}
     f_risks = drop_rule_covered(f_risks, values, confirmed, fz, getattr(settings, "RULE_SUSPECT_INDICATORS", ()),
