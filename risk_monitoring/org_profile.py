@@ -98,9 +98,15 @@ def common_metrics(contracts: Sequence[Dict[str, Any]], demping_pct: float) -> D
     single_app = [c for c in comp_apps if cp.flag(c.get("single_app_flag")) or cp.num(c.get("app_count")) == 1]
     disc = [cp.num(c.get("win_discount_pct")) for c in contracts if cp.num(c.get("win_discount_pct")) is not None]
     scores = [cp.num(c.get("score")) for c in contracts if cp.num(c.get("score")) is not None]
+    # заключённые контракты — база для изменений, расторжений и пеней (05.12.2026: доли считались от всех закупок,
+    # а изменить или расторгнуть можно только заключённый контракт)
+    signed = [c for c in contracts if c.get("contract_number")]
+    modified = sum(1 for c in signed if c.get("mod_reason_code"))
+    terminated = sum(1 for c in signed if c.get("term_code"))
+    demping = sum(1 for d in disc if d >= demping_pct)
     return {
         "contracts": n,
-        "with_contract": sum(1 for c in contracts if c.get("contract_number")),
+        "with_contract": len(signed),
         "nmck_sum": round(sum(cp.num(c.get("nmck")) or 0 for c in contracts), 2),
         "nmck_missing": sum(1 for c in contracts if cp.num(c.get("nmck")) is None),
         "contract_sum": round(sum(cp.num(c.get("contract_price")) or 0 for c in contracts), 2),
@@ -109,14 +115,20 @@ def common_metrics(contracts: Sequence[Dict[str, Any]], demping_pct: float) -> D
         "method_unknown": n - len(comp) - len(noncomp),
         "single_application": len(single_app),
         "single_application_share": _share(len(single_app), len(comp_apps)),
+        # знаменатели долей (05.12.2026): у каждой доли своя база, и «23 · 31 %» без неё читалось как доля от всех
+        # закупок; дашборд показывает «N из база · доля»
+        "single_application_base": len(comp_apps),       # конкурентные закупки с известным числом заявок
         "avg_discount_pct": round(sum(disc) / len(disc), 2) if disc else None,
-        "demping": sum(1 for d in disc if d >= demping_pct),
-        "demping_share": _share(sum(1 for d in disc if d >= demping_pct), len(disc)),
-        "modified": sum(1 for c in contracts if c.get("mod_reason_code")),
-        "modified_share": _share(sum(1 for c in contracts if c.get("mod_reason_code")), n),
-        "terminated": sum(1 for c in contracts if c.get("term_code")),
-        "terminated_share": _share(sum(1 for c in contracts if c.get("term_code")), n),
-        "penalties": sum(1 for c in contracts if cp.flag(c.get("penalty_fact"))),
+        "discount_base": len(disc),                      # закупки с известным снижением цены (и для демпинга)
+        "demping": demping,
+        "demping_share": _share(demping, len(disc)),
+        "modified": modified,
+        "modified_share": _share(modified, len(signed)),
+        "terminated": terminated,
+        "terminated_share": _share(terminated, len(signed)),
+        "penalties": sum(1 for c in signed if cp.flag(c.get("penalty_fact"))),
+        "penalties_share": _share(sum(1 for c in signed if cp.flag(c.get("penalty_fact"))), len(signed)),
+        "contracts_base": len(signed),                   # база изменений, расторжений и пеней = with_contract
         "analyzed": len(scores),
         "avg_score": round(sum(scores) / len(scores), 1) if scores else None,
         "red_zone": sum(1 for c in contracts if c.get("zone") == "red"),
@@ -384,8 +396,8 @@ def supplier_section(contracts: Sequence[Dict[str, Any]], black: Sequence[Dict[s
     enough = m["contracts"] >= settings.ORG_MIN_CONTRACTS
     # «Любимый поставщик» (BEH-006) — поведение заказчика, считается в его секции; здесь только метрика
     # top_customer_share (в БД — закупки заказчиков на мониторинге, поэтому у поставщика она завышена)
-    if m["contracts"] >= 3 and (m["terminated_share"] or 0) >= settings.SUPPLIER_TERMINATION_SHARE:
-        risks.append(_risk("BEH-002", f"Расторгнуто {m['terminated']} из {m['contracts']} контрактов поставщика",
+    if m["contracts_base"] >= 3 and (m["terminated_share"] or 0) >= settings.SUPPLIER_TERMINATION_SHARE:
+        risks.append(_risk("BEH-002", f"Расторгнуто {m['terminated']} из {m['contracts_base']} контрактов поставщика",
                            0.6, [{"src": "aggregate", "terminated_share": m["terminated_share"]}],
                            ["Проверить причины расторжений и наличие записей в РНП"]))
     if enough and (m["demping_share"] or 0) >= 0.5:
@@ -591,13 +603,23 @@ def resume_facts(role: str, section: Dict[str, Any], settings: Any) -> List[str]
     if m["single_application_share"] is not None:
         # с готовой оценкой относительно порога: модель называла 7,6 % «высокой долей» (29.11.2026)
         level = ("выше" if m["single_application_share"] >= settings.CUSTOMER_LOW_COMPETITION_SHARE else "ниже")
-        facts.append(f"Конкурентных закупок с одной заявкой: {m['single_application']} ({_pct(m['single_application_share'])}"
+        facts.append(f"Конкурентных закупок с одной заявкой: {m['single_application']}"
+                     + (f" из {m['single_application_base']} с известным числом заявок"
+                        if m.get("single_application_base") else "")
+                     + f" ({_pct(m['single_application_share'])}"
                      f" — {level} порога низкой конкуренции {_pct(settings.CUSTOMER_LOW_COMPETITION_SHARE)}).")
     if m["avg_discount_pct"] is not None:
         facts.append(f"Среднее снижение цены победителем {m['avg_discount_pct']} %; снижение ≥ {settings.DEMPING_PCT} % "
-                     f"(антидемпинговые меры) — закупок: {m['demping']} из тех, где снижение известно.")
+                     f"(антидемпинговые меры) — {m['demping']} из {m.get('discount_base') or 'тех'} закупок, где снижение "
+                     f"известно (среднее посчитано по ним же).")
     if m["modified"] or m["terminated"]:
-        facts.append(f"Контрактов изменено: {m['modified']}, расторгнуто: {m['terminated']}.")
+        base = m.get("contracts_base") or m.get("with_contract")
+        def _of(k: str) -> str:
+            """« (38 %)» — доля, если она есть в метриках."""
+            return f" ({_pct(m[k + '_share'])})" if m.get(k + "_share") is not None else ""
+
+        facts.append((f"Из {base} заключённых контрактов изменено" if base else "Контрактов изменено")
+                     + f" {m['modified']}{_of('modified')}, расторгнуто {m['terminated']}{_of('terminated')}.")
     if m["penalties"]:
         # dataset.contract.penalty_fact: в XML контракта ЕИС есть payingPenaltiesInfo — просрочка и расчёт пеней
         # (ответ разработчика 29.11.2026); раньше — «с начисленными неустойками»
