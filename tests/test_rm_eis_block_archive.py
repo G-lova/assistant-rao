@@ -426,3 +426,47 @@ class SurrogatesAndVolumesTest(unittest.TestCase):
         with mock.patch.object(module.rarfile, "RarFile", Rar):
             asyncio.run(r.extract_archive("/tmp/x.part1.rar", ".rar", out))
         self.assertEqual(sorted(os.listdir(os.path.join(out, "ПД"))), ["Том 1.pdf"])
+
+
+class HtmlInsteadOfFileTest(unittest.TestCase):
+    """Прод, 06.12.2026: «Эксп 4012 377.pdf», «фнкц.pdf» (7 КБ) — внутри HTML-страница, а не PDF."""
+
+    def setUp(self):
+        from risk_monitoring import ai_file_analyzer as m
+
+        m._EIS_PAUSED_UNTIL = 0.0
+        self.m = m
+
+    tearDown = setUp
+
+    def download_html(self, html):
+        async def download(url, **kw):
+            fd, path = tempfile.mkstemp(suffix=".pdf")
+            os.write(fd, html.encode("utf-8"))
+            os.close(fd)
+            return {"status": "success", "file_path": path}
+
+        return download
+
+    def test_detect(self):
+        d = tempfile.mkdtemp()
+        page = os.path.join(d, "p")
+        open(page, "w", encoding="utf-8").write('<!doctype html><html lang="ru"><head><title>Ошибка 404</title>')
+        self.assertEqual(self.m.html_instead_of_file(page, "Эксп 4012 377.pdf")["title"], "Ошибка 404")
+        self.assertIsNone(self.m.html_instead_of_file(page, "Печатная форма.html"))   # HTML и ожидался
+        pdf = os.path.join(d, "f")
+        open(pdf, "wb").write(b"%PDF-1.4")
+        self.assertIsNone(self.m.html_instead_of_file(pdf, "a.pdf"))
+
+    def test_page_is_download_failure(self):
+        a = analyzer(self.download_html('<!DOCTYPE html><html><head><title>Вход</title></head></html>'))
+        with self.assertRaises(self.m.FileUnavailable) as cm:
+            asyncio.run(a._load_document(1, "https://expert.example/storage/x.pdf", "фнкц.pdf"))
+        self.assertNotIsInstance(cm.exception, self.m.SourceBlocked)
+        self.assertIn("веб-страница «Вход»", str(cm.exception))
+
+    def test_eis_block_page(self):
+        a = analyzer(self.download_html('<html><title>ЕИС</title>Обнаружена подозрительная активность</html>'))
+        with self.assertRaises(self.m.SourceBlocked):
+            asyncio.run(a._load_document(1, "https://zakupki.gov.ru/44fz/filestore/x", "Эксп 4012 377.pdf"))
+        self.assertGreater(self.m._eis_pause_left(), 0)

@@ -145,6 +145,41 @@ class SourceBlocked(FileUnavailable):
 _EIS_PAUSED_UNTIL = 0.0
 
 
+# Форматы, которые не бывают HTML-страницей: HTML внутри — страница ошибки/входа/блокировки вместо файла
+_BINARY_DOC_EXT = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".odt", ".ods", ".rtf", ".pptx", ".zip", ".rar",
+                   ".7z", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".gif"}
+
+
+def html_instead_of_file(path: str, file_name: Optional[str]) -> Optional[Dict[str, str]]:
+    """Скачанный «документ» на деле — HTML-страница (ошибка, вход, блокировка ЕИС) вместо файла.
+
+    Проверяется только для форматов, которые HTML быть не могут (PDF, Office, архивы, картинки).
+
+    Args:
+        path: Скачанный файл.
+        file_name: Имя файла (по нему — ожидаемый формат).
+
+    Returns:
+        Optional[Dict[str, str]]: ``{"title", "text"}`` страницы или ``None`` (обычный файл).
+    """
+    import re
+
+    if os.path.splitext(file_name or "")[1].lower() not in _BINARY_DOC_EXT:
+        return None
+    try:
+        with open(path, "rb") as f:
+            head = f.read(65536)
+    except OSError:
+        return None
+    start = head.lstrip(b"\xef\xbb\xbf \t\r\n")[:15].lower()
+    if not (start.startswith(b"<!doctype html") or start.startswith(b"<html")):
+        return None
+    text = head.decode("utf-8", errors="replace")
+    m = re.search(r"<title[^>]*>(.*?)</title>", text, re.S | re.I)
+    title = re.sub(r"\s+", " ", m.group(1)).strip()[:120] if m else ""
+    return {"title": title, "text": text}
+
+
 def _is_eis(url: Optional[str]) -> bool:
     """Ссылка ведёт в ЕИС (zakupki.gov.ru)."""
     from urllib.parse import urlsplit
@@ -1568,6 +1603,14 @@ class AIFileAnalyzer:
             raise FileUnavailable((res or {}).get("error", "неизвестная ошибка скачивания"))
         tmp_path = res["file_path"]
         try:
+            page = None if local_path else html_instead_of_file(tmp_path, file_name)
+            if page is not None:
+                # 06.12.2026: «Эксп 4012 377.pdf», «фнкц.pdf» (7 КБ) — внутри HTML-страница, а не PDF; раньше
+                # записывались «нет текста» как обработанные. Это неудачное скачивание: другой источник / повтор
+                if "подозрительная активность" in page["text"]:
+                    _pause_eis()
+                    raise SourceBlocked("ЕИС вернул страницу «подозрительная активность» вместо файла")
+                raise FileUnavailable(f"вместо файла получена веб-страница «{page['title'] or 'без заголовка'}»")
             sha = sha256_file(tmp_path)
             size = os.path.getsize(tmp_path)
             ext = file_ext(file_name, res.get("file_extension"), tmp_path)
