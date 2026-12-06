@@ -1,7 +1,7 @@
 """Клиент API анализа ИИ внешней системы риск-мониторинга (чтение и запись ``ai_analysis``)."""
 import asyncio
 import json
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 import aiohttp
 
@@ -113,8 +113,10 @@ class RiskMonitoringAPI:
             raise ValueError(f"Недопустимая таблица: {table}")
 
     @async_retry(RISK_API_RETRY_CONFIG)
-    async def _request(self, method: str, url: str = None, **kwargs) -> Dict[str, Any]:
+    async def _request(self, method: str, url: str = None, require_ok: bool = True, **kwargs) -> Dict[str, Any]:
         """Запрос к API с лимитом частоты и повторами на 429/503/5xx (с учётом ``Retry-After``).
+
+        ``require_ok`` — ответ обязан содержать ``"status": "ok"`` (у ``PUT ai-analysis-log/history`` его нет).
 
         Ожидание лимита частоты ограничено ``LIMITER_WAIT`` секундами: зависнуть на нём задача не может.
         """
@@ -147,7 +149,7 @@ class RiskMonitoringAPI:
                 raise RiskAPIError(f"HTTP {resp.status}: {str(body)[:2000]}", resp.status)
 
             data = await resp.json(content_type=None)
-            if data.get("status") != "ok":
+            if require_ok and data.get("status") != "ok":
                 raise RiskAPIError(f"Неожиданный ответ: {str(data)[:300]}")
             return data
 
@@ -217,6 +219,32 @@ class RiskMonitoringAPI:
         """Адрес метода API рядом с ``/ai-analysis`` (``/daily-runs``, ``/organisations``)."""
         base = self.url.rsplit("/ai-analysis", 1)[0] if "/ai-analysis" in self.url else self.url.rstrip("/")
         return f"{base}/{path}"
+
+    async def put_history(self, table: str, record_id: int, rows: List[Dict[str, Any]], since: Optional[str] = None,
+                          through: Optional[str] = None) -> Dict[str, Any]:
+        """Заменяет загруженную историю записи в журнале (``PUT /api/risk-monitoring/ai-analysis-log/history``).
+
+        Метод Артура (stage, 06.12.2026): точки ``{as_of, ai_analysis}`` заменяют ранее загруженные точки записи в
+        границах ``since`` / ``through`` (без границ — всю загруженную историю, только ``since`` — с этой даты).
+        Обычные записи журнала (``PATCH``) не трогаются. До 500 точек за запрос; ``through`` без ``since`` — 400.
+
+        Args:
+            table: ``risk_monitoring_contracts`` / ``risk_monitoring_organisations``.
+            record_id: id записи.
+            rows: Точки по возрастанию ``as_of``.
+            since: Начало замены ``ГГГГ-ММ-ДД``.
+            through: Конец замены (включительно).
+
+        Returns:
+            Dict[str, Any]: Ответ API (``deleted``, ``inserted``).
+        """
+        self._check_table(table)
+        body: Dict[str, Any] = {"table_name": table, "record_id": int(record_id), "rows": rows}
+        if since:
+            body["since"] = since
+        if through:
+            body["through"] = through
+        return await self._request("PUT", url=self._sibling("ai-analysis-log/history"), json=body, require_ok=False)
 
     @property
     def daily_runs_url(self) -> str:

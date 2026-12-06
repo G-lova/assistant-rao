@@ -362,10 +362,18 @@ class OrgAnalyzer:
             if save and ser and self.repo is not None and hasattr(self.repo, "replace_history_snapshots"):
                 written = await self.repo.replace_history_snapshots(self.env, "organisation", cid, ser,
                                                                     float(settings.RM_SNAPSHOT_MIN_SCORE_DELTA))
+            pushed = None
+            if save and ser:
+                from risk_monitoring import history_push, snapshots
+
+                # окно ряда: заменяются только его дни, обе роли сразу (06.12.2026)
+                pushed = await history_push.push(getattr(self, "risk_api", None), self.env, "organisation", cid,
+                                                 snapshots.thin(ser, float(settings.RM_SNAPSHOT_MIN_SCORE_DELTA)),
+                                                 since=ser[0]["as_of"], through=ser[-1]["as_of"])
             brief = lambda s: {"as_of": s["as_of"], "quality_index": (s.get("customer") or {}).get("quality_index"),  # noqa: E731
                                "score": s.get("score"), "zone": s.get("zone")}
             res = {"organisation_id": oid, "canonical_id": cid, "status": "done" if ser else "no_data",
-                   "dates": len(dates), "written": written,
+                   "dates": len(dates), "written": written, "pushed": pushed,
                    "first": brief(ser[0]) if ser else None, "last": brief(ser[-1]) if ser else None}
             if include_series:
                 res["series"] = [{**brief(s), "contracts": s.get("contracts"), "supplier": s.get("supplier"),

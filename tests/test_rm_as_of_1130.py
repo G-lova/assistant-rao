@@ -137,8 +137,13 @@ class HistoryTest(unittest.TestCase):
         an = self.analyzer()
         res = asyncio.run(an.history([26, 99], include_series=True))
         self.assertEqual([r["status"] for r in res], ["done", "not_found"])
-        series = res[0]["series"]
+        # точки событий ЕИС; кроме них в ряду — понедельники пересчёта затухания (06.12.2026)
+        series = [s for s in res[0]["series"] if s["reason"] == "eis"]
         self.assertEqual([s["as_of"] for s in series], ["2024-11-12", "2024-11-25", "2024-12-02", "2025-03-01"])
+        from datetime import date
+
+        decay = [s["as_of"] for s in res[0]["series"] if s["reason"] == "decay"]
+        self.assertTrue(decay and all(date.fromisoformat(d).weekday() == 0 for d in decay))
         first, last = series[0], series[-1]
         self.assertNotIn("PROC-001", first["risk_codes"])
         self.assertNotIn("CTR-004", first["risk_codes"])
@@ -154,7 +159,8 @@ class HistoryTest(unittest.TestCase):
     def test_until(self):
         """Граница ряда: до заключения контракта."""
         res = asyncio.run(self.analyzer().history([26], until="2024-11-30", include_series=True))
-        self.assertEqual([s["as_of"] for s in res[0]["series"]], ["2024-11-12", "2024-11-25"])
+        self.assertEqual([s["as_of"] for s in res[0]["series"]], ["2024-11-12", "2024-11-18", "2024-11-25"])
+        self.assertEqual([s["reason"] for s in res[0]["series"]], ["eis", "decay", "eis"])
 
 
 class SeriesThinningTest(unittest.TestCase):
