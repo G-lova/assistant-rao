@@ -43,6 +43,24 @@ def _key_customer(r: Dict[str, Any]) -> Tuple[str, str]:
     return (str(r.get("inn") or "").strip(), str(r.get("kpp") or "").strip())
 
 
+def in_window(rows: List[Dict[str, Any]], since: str) -> List[Dict[str, Any]]:
+    """Закупки, опубликованные не раньше ``since``. Строка без ``date_public`` остаётся: SQL уже отобрал её по
+    периоду (``customer_contracts.sql`` / ``supplier_contracts.sql``)."""
+    return [r for r in rows if not r.get("date_public") or str(r["date_public"])[:10] >= since]
+
+
+# поля риска в профиле за дополнительный период (без доказательств и находок — они в основном профиле)
+COMPACT_RISK_KEYS = ("rule_id", "title", "category", "level", "confidence", "description", "law", "source",
+                     "score_contribution", "behaviour_contribution")
+
+
+def compact_section(sec: Dict[str, Any]) -> Dict[str, Any]:
+    """Секция профиля за дополнительный период: без доказательств и находок рисков и без ссылок резюме."""
+    out = {k: v for k, v in sec.items() if k not in ("risks", "top_factors", "resume_entities")}
+    out["risks"] = [{k: r.get(k) for k in COMPACT_RISK_KEYS if k in r} for r in sec.get("risks") or []]
+    return out
+
+
 class OrgAnalyzer:
     """Аналитика организаций.
 
@@ -146,11 +164,15 @@ class OrgAnalyzer:
         cards.sort(key=lambda c: (str(c.get("date_public") or ""), int(c["id"])))
         return list(dict.fromkeys(int(c["id"]) for c in cards if c.get("id") is not None))
 
-    async def analyze_ids(self, org_ids: List[int]) -> List[Dict[str, Any]]:
+    async def analyze_ids(self, org_ids: List[int], since: Optional[str] = None,
+                          until: Optional[str] = None) -> List[Dict[str, Any]]:
         """Аналитика организаций по id.
 
         Args:
             org_ids: id ``risk_monitoring_organisations`` (любая строка группы — по году или дубль).
+            since: Начало периода ``ГГГГ-ММ-ДД`` вместо «сегодня минус ``period_months``» (профиль за произвольный
+                период, ``GET /organisations/{id}/profile``, 07.12.2026).
+            until: Конец периода (включительно): закупки, опубликованные позже, и более поздние жалобы не входят.
 
         Returns:
             List[Dict[str, Any]]: ``organisation_id``, ``canonical_id``, ``status``, баллы секций, ``ai_analysis``.
@@ -158,13 +180,19 @@ class OrgAnalyzer:
         ids = list(dict.fromkeys(int(i) for i in org_ids))
         progress.subject(f"Организации ({len(ids)})")
         rows, targets, result_for = await self._resolve(ids)
-        since = self.since()
-        async with progress.step(f"чтение закупок заказчиков и контрактов поставщиков с {since}") as st:
+        custom = bool(since or until)
+        since = since or self.since(date.fromisoformat(until) if until else None)
+        self.until = until
+        # дополнительные периоды карточки (с начала года, ORG_EXTRA_PERIODS, 07.12.2026): закупки читаются один раз —
+        # за самый длинный период, основной профиль считается по своему окну
+        periods = [] if custom else self.extra_periods()
+        fetch_since = min([since] + [p["since"] for p in periods])
+        async with progress.step(f"чтение закупок заказчиков и контрактов поставщиков с {fetch_since}") as st:
             cust_ids = sorted({int(g["id"]) for t in targets.values() for g in t["customer_rows"]})
-            customer_contracts = await self._query("customer_contracts.sql", head=[since], ids=cust_ids) \
+            customer_contracts = await self._query("customer_contracts.sql", head=[fetch_since], ids=cust_ids) \
                 if "customer" in self.roles and cust_ids else []
             sup_inns = sorted({t["inn"] for t in targets.values()})
-            supplier_contracts = await self._query("supplier_contracts.sql", head=[since], inns=sup_inns) \
+            supplier_contracts = await self._query("supplier_contracts.sql", head=[fetch_since], inns=sup_inns) \
                 if "supplier" in self.roles and sup_inns else []
             black_inns = sorted({str(c.get("supplier_inn")).strip() for c in customer_contracts if c.get("supplier_inn")} | set(sup_inns))
             black = await self._safe_query("black_list.sql", inns=black_inns) if black_inns else []
@@ -172,7 +200,7 @@ class OrgAnalyzer:
             # жалобы: заявитель раскрывается только в жалобе — по ИНН заказчиков и поставщиков
             org_inns = sorted({t["inn"] for t in targets.values()})
             nums = sorted({str(c["number"]) for c in customer_contracts if c.get("number")})
-            rows_c = await self._safe_query("complaints_by_inn.sql", head=[since], inns=org_inns, inns2=org_inns,
+            rows_c = await self._safe_query("complaints_by_inn.sql", head=[fetch_since], inns=org_inns, inns2=org_inns,
                                             nums=nums) if org_inns else []
             # отзыв, решение и приостановка той же жалобы — без ИНН заявителя, по номеру жалобы
             numbers = sorted({str(r["complaint_number"]) for r in rows_c if r.get("complaint_number")})
@@ -181,7 +209,11 @@ class OrgAnalyzer:
             check_since = (date.today() - timedelta(days=settings.CHECK_LOOKBACK_DAYS)).isoformat()
             self.checks = control_checks.normalize(await self._safe_query("checks_recent.sql", [check_since])) \
                 if "customer" in self.roles else []
-            stored = await self._internal(list(targets))
+            if until:
+                customer_contracts = [c for c in customer_contracts if str(c.get("date_public") or "")[:10] <= until]
+                supplier_contracts = [c for c in supplier_contracts if str(c.get("date_public") or "")[:10] <= until]
+            # профиль за произвольный период не сравнивается с сохранённым за 12 месяцев: изменения балла нет
+            stored = {} if custom else await self._internal(list(targets))
             st["detail"] = f"как заказчик {len(customer_contracts)}, как поставщик {len(supplier_contracts)}, реестр {len(black)}"
 
         done: Dict[int, Dict[str, Any]] = {}
@@ -191,8 +223,10 @@ class OrgAnalyzer:
             """Одна организация с обработкой ошибок."""
             async with sem:
                 try:
-                    done[cid] = await self._analyze(cid, t, customer_contracts, supplier_contracts, black, rnp,
-                                                    stored.get(cid), since)
+                    done[cid] = await self._analyze(cid, t, in_window(customer_contracts, since),
+                                                    in_window(supplier_contracts, since), black, rnp,
+                                                    stored.get(cid), since,
+                                                    extra=(periods, customer_contracts, supplier_contracts))
                 except Exception as e:  # noqa: BLE001
                     logger.error(f"Ошибка аналитики организации {cid}: {e}", exc_info=True)
                     done[cid] = {"status": "error", "error": f"{type(e).__name__}: {e}", "pushed": False}
@@ -212,14 +246,22 @@ class OrgAnalyzer:
 
     async def _analyze(self, cid: int, t: Dict[str, Any], customer_contracts: List[Dict[str, Any]],
                        supplier_contracts: List[Dict[str, Any]], black: List[Dict[str, Any]], rnp: List[Dict[str, Any]],
-                       stored: Optional[Dict[str, Any]], since: str) -> Dict[str, Any]:
-        """Секции одной организации, резюме, сохранение и запись."""
+                       stored: Optional[Dict[str, Any]], since: str,
+                       extra: Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]] = None
+                       ) -> Dict[str, Any]:
+        """Секции одной организации, резюме, сохранение и запись.
+
+        ``extra`` — дополнительные периоды (:meth:`extra_periods`) и закупки за самый длинный из них: секции за эти
+        периоды кладутся в ``ai_analysis.periods`` (:meth:`_periods`)."""
         prev = (stored or {}).get("ai_analysis") or {}
         name = t["row"].get("short_name") or t["row"].get("name")
         progress.subject(f"Организация {cid} «{name or ''}»")
         ai: Dict[str, Any] = {"organisation": {"canonical_id": cid, "inn": t["inn"], "kpp": t["row"].get("kpp"),
                                                "name": name, "rows": sorted(int(g["id"]) for g in t["customer_rows"])},
                               "period": {"since": since, "months": self.period_months}}
+        until = getattr(self, "until", None)
+        if until:
+            ai["period"]["until"] = until
         summary: Dict[str, Any] = {}
         from risk_monitoring import resume_entities
 
@@ -231,9 +273,9 @@ class OrgAnalyzer:
             mine = [c for c in customer_contracts if c.get("organisation_id") is not None and int(c["organisation_id"]) in ids]
             if mine:
                 sec = org_profile.customer_section(mine, black, settings, org_profile.previous_customer_score(prev),
-                                                   complaint_items=org_profile.complaints(
+                                                   complaint_items=self._until(org_profile.complaints(
                                                        getattr(self, "complaint_rows", []), t["inn"], "customer",
-                                                       [c.get("number") for c in mine]),
+                                                       [c.get("number") for c in mine])),
                                                    check_metrics=control_checks.customer_metrics(
                                                        getattr(self, "checks", []), t["inn"],
                                                        [c.get("number") for c in mine]))
@@ -248,7 +290,7 @@ class OrgAnalyzer:
             mine = [c for c in supplier_contracts if str(c.get("supplier_inn") or "").strip() == t["inn"]]
             sup_black = [b for b in black if str(b.get("inn") or "").strip() == t["inn"]]
             sup_rnp = [e for e in rnp if str(e.get("inn") or "").strip() == t["inn"]]
-            filed = org_profile.complaints(getattr(self, "complaint_rows", []), t["inn"], "supplier")
+            filed = self._until(org_profile.complaints(getattr(self, "complaint_rows", []), t["inn"], "supplier"))
             if mine or sup_black or sup_rnp or filed:
                 sec = org_profile.supplier_section(mine, sup_black, t["inn"], settings,
                                                    (prev.get("supplier") or {}).get("score"), rnp=sup_rnp,
@@ -260,11 +302,14 @@ class OrgAnalyzer:
                     resume_entities.for_organisation("supplier", own, sec), sec.get("resume"))
                 ai["supplier"] = sec
                 summary["supplier_score"] = sec["score"]
+        if extra and extra[0] and (ai.get("customer") or ai.get("supplier")):
+            async with progress.step("профиль за другие периоды"):
+                ai["periods"] = self._periods(t, name, extra, black, rnp, prev)
         pipeline = passport.pipeline_block("S3", "completed", self.model if self.llm else None,
                                            {"org_resume": PROMPT_VERSION} if self.llm else {})
         pipeline["schema_version"] = org_profile.SCHEMA_VERSION
         ai["pipeline"] = pipeline
-        ai["as_of"] = date.today().isoformat()   # дата состояния профиля (01.12.2026) — для истории Псвод на дашбордах
+        ai["as_of"] = until or date.today().isoformat()   # дата состояния профиля (01.12.2026) — для истории Псвод на дашбордах
         result = {"status": "done" if (ai.get("customer") or ai.get("supplier")) else "no_data", "pushed": False,
                   **summary, "ai_analysis": ai}
         if self.push_results and result["status"] == "done":
@@ -362,10 +407,18 @@ class OrgAnalyzer:
             if save and ser and self.repo is not None and hasattr(self.repo, "replace_history_snapshots"):
                 written = await self.repo.replace_history_snapshots(self.env, "organisation", cid, ser,
                                                                     float(settings.RM_SNAPSHOT_MIN_SCORE_DELTA))
+            pushed = None
+            if save and ser:
+                from risk_monitoring import history_push, snapshots
+
+                # окно ряда: заменяются только его дни, обе роли сразу (06.12.2026)
+                pushed = await history_push.push(getattr(self, "risk_api", None), self.env, "organisation", cid,
+                                                 snapshots.thin(ser, float(settings.RM_SNAPSHOT_MIN_SCORE_DELTA)),
+                                                 since=ser[0]["as_of"], through=ser[-1]["as_of"])
             brief = lambda s: {"as_of": s["as_of"], "quality_index": (s.get("customer") or {}).get("quality_index"),  # noqa: E731
                                "score": s.get("score"), "zone": s.get("zone")}
             res = {"organisation_id": oid, "canonical_id": cid, "status": "done" if ser else "no_data",
-                   "dates": len(dates), "written": written,
+                   "dates": len(dates), "written": written, "pushed": pushed,
                    "first": brief(ser[0]) if ser else None, "last": brief(ser[-1]) if ser else None}
             if include_series:
                 res["series"] = [{**brief(s), "contracts": s.get("contracts"), "supplier": s.get("supplier"),
@@ -444,6 +497,84 @@ class OrgAnalyzer:
         except Exception as e:  # noqa: BLE001
             logger.warning(f"Прошлые результаты организаций не получены: {type(e).__name__}: {e}")
             return {}
+
+    def _until(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Жалобы с датой не позже конца периода (``until``; без него — все)."""
+        until = getattr(self, "until", None)
+        return [c for c in items if str(c.get("date") or "")[:10] <= until] if until else items
+
+    def extra_periods(self, today: Optional[date] = None) -> List[Dict[str, Any]]:
+        """Дополнительные периоды профиля для фильтра карточки организации (07.12.2026).
+
+        ``ORG_EXTRA_PERIODS``: число месяцев (``"24"``, ``"36"``) или ``"ytd"`` — с 1 января текущего года.
+        Период, совпадающий с основным (``period_months``), не повторяется.
+
+        Returns:
+            List[Dict[str, Any]]: ``key``, ``since`` (``ГГГГ-ММ-ДД``), ``months`` (для ``ytd`` — ``None``).
+        """
+        if not getattr(self, "include_periods", True):
+            return []
+        today = today or date.today()
+        out = []
+        for key in getattr(settings, "ORG_EXTRA_PERIODS", ()) or ():
+            key = str(key)
+            if key == "ytd":
+                out.append({"key": "ytd", "since": date(today.year, 1, 1).isoformat(), "months": None})
+            elif key.isdigit() and int(key) != self.period_months:
+                out.append({"key": key, "since": (today - timedelta(days=round(30.44 * int(key)))).isoformat(),
+                            "months": int(key)})
+        return out
+
+    def _periods(self, t: Dict[str, Any], name: str,
+                 extra: Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]],
+                 black: List[Dict[str, Any]], rnp: List[Dict[str, Any]], prev: Dict[str, Any]) -> Dict[str, Any]:
+        """Профиль заказчика и поставщика за дополнительные периоды — для фильтра по периоду на карточке.
+
+        Считается тем же кодом, что основной профиль, по закупкам, опубликованным с начала периода; жалобы — с той же
+        даты. Без модели: резюме шаблонное (``org_profile.default_resume``). Без подробностей рисков (доказательства,
+        находки) — карточке хватает кода, названия, уровня и описания; полные — в основном профиле.
+
+        Returns:
+            Dict[str, Any]: ``key → {"since", "until", "months", "customer"?, "supplier"?}``.
+        """
+        periods, cust_all, sup_all = extra
+        until = date.today().isoformat()
+        prev_periods = prev.get("periods") or {}
+        out: Dict[str, Any] = {}
+        ids = {int(g["id"]) for g in t["customer_rows"]}
+        filed_all = getattr(self, "complaint_rows", [])
+        for per in periods:
+            since = per["since"]
+            item: Dict[str, Any] = {"since": since, "until": until, "months": per["months"]}
+            old = prev_periods.get(per["key"]) or {}
+            if "customer" in self.roles:
+                mine = [c for c in in_window(cust_all, since)
+                        if c.get("organisation_id") is not None and int(c["organisation_id"]) in ids]
+                if mine:
+                    sec = org_profile.customer_section(
+                        mine, black, settings, (old.get("customer") or {}).get("score"),
+                        complaint_items=[c for c in org_profile.complaints(filed_all, t["inn"], "customer",
+                                                                           [m.get("number") for m in mine])
+                                         if str(c.get("date") or "")[:10] >= since],
+                        check_metrics=control_checks.customer_metrics(getattr(self, "checks", []), t["inn"],
+                                                                      [m.get("number") for m in mine]))
+                    sec["resume"] = org_profile.default_resume("customer", name, sec, settings)
+                    item["customer"] = compact_section(sec)
+            if "supplier" in self.roles:
+                mine = [c for c in in_window(sup_all, since) if str(c.get("supplier_inn") or "").strip() == t["inn"]]
+                sup_black = [b for b in black if str(b.get("inn") or "").strip() == t["inn"]]
+                sup_rnp = [e for e in rnp if str(e.get("inn") or "").strip() == t["inn"]]
+                filed = [c for c in org_profile.complaints(filed_all, t["inn"], "supplier")
+                         if str(c.get("date") or "")[:10] >= since]
+                if mine or sup_black or sup_rnp or filed:
+                    sec = org_profile.supplier_section(mine, sup_black, t["inn"], settings,
+                                                       (old.get("supplier") or {}).get("score"), rnp=sup_rnp,
+                                                       complaint_items=filed)
+                    sec["resume"] = org_profile.default_resume("supplier", name, sec, settings)
+                    item["supplier"] = compact_section(sec)
+            if item.get("customer") or item.get("supplier"):
+                out[per["key"]] = item
+        return out
 
     async def _resume(self, role: str, name: str, sec: Dict[str, Any]) -> str:
         """Резюме секции моделью или шаблоном."""

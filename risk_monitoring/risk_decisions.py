@@ -230,3 +230,141 @@ def recalc(ai: Dict[str, Any], entry: Optional[Dict[str, Any]], cfg: Any,
     # дата состояния (01.12.2026): решение аналитика меняет оценку в день пересчёта
     new["as_of"] = (now or datetime.now()).date().isoformat()
     return new
+
+
+# ------------------------------------------------------------------ решения на дату (история оценки, 06.12.2026)
+def _day(v: Any) -> Optional[str]:
+    """``ГГГГ-ММ-ДД`` из даты, даты-времени или строки ``ГГГГ-ММ-ДД ЧЧ:ММ:СС``."""
+    if v is None or v == "":
+        return None
+    s = v.isoformat() if hasattr(v, "isoformat") else str(v)
+    return s[:10] if len(s) >= 10 and s[4] == "-" else None
+
+
+# подписи статусов в meta журнала смен (записи без from_status / to_status — stage, до 09.11.2026)
+STATUS_LABELS = {"на рассмотрении": PENDING, "подтверждён": CONFIRMED, "подтвержден": CONFIRMED,
+                 "отклонён": REJECTED, "отклонен": REJECTED, "на контроле": 3, "устранён": 4, "устранен": 4}
+
+
+def _status(code: Any, label: Any) -> Optional[int]:
+    """Код статуса из ``to_status`` / ``from_status`` или, если его нет, из подписи (``to`` / ``from``)."""
+    v = _int(code)
+    if v is not None:
+        return v
+    return STATUS_LABELS.get(str(label or "").strip().lower())
+
+
+def group_events(rows: Iterable[Dict[str, Any]]) -> Dict[int, Dict[Row, List[Tuple[str, Optional[int], int]]]]:
+    """Смены статуса строк рисков (``risk_decision_events.sql``) по закупкам.
+
+    Журнал ``risk_monitoring_document_risk_events`` ведёт дашборд с 04.12.2026: строка ``type = status`` на каждую
+    смену статуса строки риска, ``meta.from_status`` / ``meta.to_status``, ``created_at`` — время решения.
+
+    Args:
+        rows: ``contract_id``, ``scope_type``, ``scope_id``, ``rule_id``, ``from_status``, ``to_status``,
+            ``created_at``.
+
+    Returns:
+        Dict[int, Dict[Row, List[Tuple[str, Optional[int], int]]]]: ``contract_id → {строка: [(день, из, в), …]}``,
+        смены по времени.
+    """
+    out: Dict[int, Dict[Row, List[Tuple[str, Optional[int], int, str]]]] = {}
+    for r in rows or []:
+        cid, sid = _int(r.get("contract_id")), _int(r.get("scope_id"))
+        to = _status(r.get("to_status"), r.get("to_label"))
+        day, code = _day(r.get("created_at")), r.get("rule_id")
+        if cid is None or sid is None or to is None or not day or not code:
+            continue
+        key = (str(r.get("scope_type") or "file"), sid, code)
+        stamp = str(r.get("created_at"))
+        out.setdefault(cid, {}).setdefault(key, []).append(
+            (day, _status(r.get("from_status"), r.get("from_label")), to, stamp))
+    return {cid: {k: [(d, f, t) for d, f, t, _ in sorted(v, key=lambda x: x[3])] for k, v in rows_.items()}
+            for cid, rows_ in out.items()}
+
+
+def decision_days(events: Optional[Dict[Row, List[Tuple[str, Optional[int], int]]]]) -> List[str]:
+    """Дни, в которые менялся статус хоть одной строки рисков закупки, по возрастанию."""
+    return sorted({d for evs in (events or {}).values() for d, _, _ in evs})
+
+
+def entry_on(entry: Optional[Dict[str, Any]], events: Optional[Dict[Row, List[Tuple[str, Optional[int], int]]]],
+             day: str) -> Optional[Dict[str, Any]]:
+    """Решения по закупке на конец дня ``day`` — для истории оценки на даты.
+
+    Статус строки на дату — ``to_status`` последней смены не позже дня; если все смены позже — ``from_status`` первой
+    (до решения). Строка без смен в журнале (решение принято до 04.12.2026, когда журнала ещё не было) сохраняет
+    текущий статус: даты решения взять неоткуда.
+
+    Args:
+        entry: Текущие решения (:func:`group_rows`).
+        events: Смены статуса строк закупки (:func:`group_events`).
+        day: ``ГГГГ-ММ-ДД``.
+
+    Returns:
+        Optional[Dict[str, Any]]: ``{"codes", "rows"}`` на дату (как :func:`group_rows`).
+    """
+    if not events:
+        return entry
+    rows = dict((entry or {}).get("rows") or {})
+    for key, evs in events.items():
+        before = [t for d, _, t in evs if d <= day]
+        if before:
+            rows[key] = before[-1]
+        elif evs[0][1] is not None:
+            rows[key] = evs[0][1]
+        else:
+            rows[key] = PENDING
+    codes = {code: st for (scope, _, code), st in rows.items() if scope == "contract"}
+    return {"codes": codes, "rows": rows}
+
+
+def add_status_dates(events: Dict[int, Dict[Row, List[Tuple[str, Optional[int], int]]]],
+                     rows: Iterable[Dict[str, Any]]) -> Dict[int, Dict[Row, List[Tuple[str, Optional[int], int]]]]:
+    """Решения без записи в журнале смен — одной сменой «на рассмотрении → текущий статус» в ``status_changed_at``.
+
+    Args:
+        events: Результат :func:`group_events` (дополняется на месте).
+        rows: ``risk_decision_dates.sql``: ``contract_id``, ``scope_type``, ``scope_id``, ``rule_id``, ``status``,
+            ``status_changed_at``.
+
+    Returns:
+        Dict[int, Dict[Row, List[Tuple[str, Optional[int], int]]]]: Те же ``events``.
+    """
+    for r in rows or []:
+        cid, sid, st = _int(r.get("contract_id")), _int(r.get("scope_id")), _int(r.get("status"))
+        day, code = _day(r.get("status_changed_at")), r.get("rule_id")
+        if cid is None or sid is None or st is None or not day or not code:
+            continue
+        key = (str(r.get("scope_type") or "file"), sid, code)
+        evs = events.setdefault(cid, {})
+        if key not in evs:
+            evs[key] = [(day, PENDING, st)]
+    return events
+
+
+def file_statuses_on(statuses: Dict[Tuple[int, str], int],
+                     events: Optional[Dict[Row, List[Tuple[str, Optional[int], int]]]],
+                     day: str) -> Dict[Tuple[int, str], int]:
+    """Статусы строк рисков файлов на конец дня ``day`` — для сборки закупки на дату (07.12.2026).
+
+    ``build_contract_analysis`` снимает риски документа по статусу его строки (``file_risk_statuses.sql``: «Отклонён»,
+    «Не относится»). В истории это текущие статусы — решение 07.12 снимало риск на всех датах ряда. Строки с записями в
+    журнале смен получают статус на дату (:func:`entry_on`), остальные — текущий.
+
+    Args:
+        statuses: ``(file_id, rule_id) → статус`` — текущие.
+        events: Смены статуса строк закупки (:func:`group_events`).
+        day: ``ГГГГ-ММ-ДД``.
+
+    Returns:
+        Dict[Tuple[int, str], int]: Статусы на дату (копия).
+    """
+    out = dict(statuses or {})
+    file_events = {k: v for k, v in (events or {}).items() if k[0] == "file"}
+    if not file_events:
+        return out
+    rows = (entry_on(None, file_events, day) or {}).get("rows") or {}
+    for (scope, sid, code), st in rows.items():
+        out[(sid, code)] = st
+    return out

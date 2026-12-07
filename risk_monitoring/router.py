@@ -22,6 +22,8 @@
 * ``POST /risk-monitoring/rules/recalc`` — разовая пересборка закупок, чьи правила портала расходятся с результатом;
 * ``POST /risk-monitoring/organisations/history`` — аналитика организаций на каждый день (ряд срезов);
 * ``GET /risk-monitoring/summary/range?since=&until=`` — сводка за произвольный период по срезам оценки;
+* ``GET /risk-monitoring/organisations/{id}/profile?since=&until=`` (или ``months=``) — профиль организации за
+  произвольный период, сразу в ответе, без модели и без записи;
 * статус задачи — существующий ``GET /task/{task_id}``.
 
 Окружение внешней системы — заголовок ``X-API-Database`` (как в остальных эндпоинтах).
@@ -959,6 +961,65 @@ async def organisations_history(req: OrgHistoryRequest,
                 "include_series": req.include_series, "with_contracts": req.with_contracts, "step": req.step},
         queue="risk_monitoring")
     return {"task_id": task.id, "status": "queued", "organisations": len(req.ids)}
+
+
+@router.get("/organisations/{organisation_id}/profile")
+@router.get("/organizations/{organisation_id}/profile", include_in_schema=False)
+async def organisation_profile(organisation_id: int, since: Optional[str] = None, until: Optional[str] = None,
+                               months: Optional[int] = None, role: Optional[str] = None,
+                               x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Профиль организации за произвольный период — сразу в ответе (фильтр периода на карточке, 07.12.2026).
+
+    Тот же расчёт, что у ``POST /organisations/analysis``, по закупкам, опубликованным в периоде: Псвод и зона
+    заказчика, балл поставщика, метрики со знаменателями, концентрация, поведенческие риски, предупреждения. Без
+    модели — резюме шаблонное. Ничего не записывает ни во внешнюю БД, ни к нам; изменения балла (``delta``) нет.
+
+    Период: ``since`` … ``until`` (по умолчанию ``until`` — сегодня) или ``months`` месяцев до ``until``
+    (по умолчанию ``ORG_PERIOD_MONTHS``). Не длиннее 60 месяцев.
+
+    Args:
+        organisation_id: id ``risk_monitoring_organisations`` (любая строка группы).
+        since: Начало периода ``ГГГГ-ММ-ДД``.
+        until: Конец периода ``ГГГГ-ММ-ДД`` (включительно).
+        months: Длина периода, месяцев (1–60), если ``since`` не задан.
+        role: ``customer`` / ``supplier`` — только одна секция (быстрее); по умолчанию обе.
+        x_api_database: Окружение внешней системы.
+
+    Returns:
+        dict: ``organisation_id``, ``canonical_id``, ``status`` (``done`` / ``no_data`` / ``not_found`` / ``skipped``)
+        и ``ai_analysis`` в формате результата организации: ``period`` (``since``, ``until``), ``customer``,
+        ``supplier``, ``as_of``.
+
+    Raises:
+        HTTPException: 400 — неверные даты, ``since`` > ``until``, период длиннее 60 месяцев, неизвестная роль.
+    """
+    from datetime import date
+
+    from configs.http_client_manager import HTTPClientManager
+    from risk_monitoring.org_analyzer import ROLES, OrgAnalyzer
+
+    _check_dates(since, until)
+    if months is not None and not 1 <= months <= 60:
+        raise HTTPException(status_code=400, detail="months — от 1 до 60")
+    if role and role not in ROLES:
+        raise HTTPException(status_code=400, detail=f"role — {' или '.join(ROLES)}")
+    until = until or date.today().isoformat()
+    if since and since > until:
+        raise HTTPException(status_code=400, detail="Нужно since ≤ until")
+    if since and (date.fromisoformat(until) - date.fromisoformat(since)).days > round(30.44 * 60):
+        raise HTTPException(status_code=400, detail="Период не длиннее 60 месяцев")
+    async with HTTPClientManager(timeout=120.0) as mgr:
+        oa = OrgAnalyzer(mgr, x_api_database, None, push_results=False, use_llm=False,
+                         roles=(role,) if role else ROLES, period_months=months)
+        oa.include_periods = False
+        res = await oa.analyze_ids([organisation_id], since=since, until=until)
+    out = res[0] if res else {"organisation_id": organisation_id, "status": "not_found"}
+    if out.get("status") == "not_found":
+        raise HTTPException(status_code=404, detail="Организация не найдена")
+    if since and out.get("ai_analysis"):
+        # заданы даты — длина периода в месяцах не определена
+        out["ai_analysis"]["period"]["months"] = None
+    return out
 
 
 @router.get("/summary/range")

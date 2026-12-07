@@ -259,3 +259,16 @@ def to_write(kind: str, items: Iterable[tuple], last: Dict[int, Dict[str, Any]],
         if changed(prev, snap, min_delta):
             out[eid] = snap
     return list(out.items())
+
+
+def thin(series: Iterable[Dict[str, Any]], min_delta: float = 1.0) -> List[Dict[str, Any]]:
+    """Ряд «история на даты» без срезов, не отличающихся от предыдущего в ряду (график ступенькой).
+
+    Тем же рядом пишутся ``rm_snapshots`` (:meth:`configs.ai_repo.AIRepo.replace_history_snapshots`) и точки журнала
+    внешней системы (:mod:`risk_monitoring.history_push`).
+    """
+    kept: List[Dict[str, Any]] = []
+    for snap in series:
+        if changed(kept[-1] if kept else None, snap, min_delta, ignore_date=True):
+            kept.append(snap)
+    return kept

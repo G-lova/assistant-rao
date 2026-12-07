@@ -513,10 +513,7 @@ class AIRepo:
 
         if AIRepo._snapshots_off:
             return 0
-        kept: List[Dict[str, Any]] = []
-        for snap in series:
-            if snapshots.changed(kept[-1] if kept else None, snap, min_delta, ignore_date=True):
-                kept.append(snap)
+        kept = snapshots.thin(series, min_delta)
         args = [(env, kind, int(external_id), _date.fromisoformat(s["as_of"]), "history", s.get("score"), s.get("zone"),
                  json.dumps(s, ensure_ascii=False, default=str)) for s in kept]
         try:

@@ -1152,12 +1152,46 @@ def rm_decisions_task(self, environment: str = None, push: bool = None, minutes:
                                                   settings)) is not None]
                 await push_and_save(repo, ca.risk_api.patch_ai_analysis, env, "contract", EXTERNAL_TABLE, changed,
                                     push, out)
+                recalculated.extend(cid for cid, _ in changed)
         return out
 
+    recalculated: List[int] = []
     out = asyncio.run(_pulsed(run(), self.name, self.request.id))
+    if recalculated and push:
+        out["history"] = _schedule_history_after_decisions(environment, recalculated)
     if out.get("updated"):
         logger.info(f"Пересчёт после решений аналитиков: {out}")
     return out
+
+
+def _schedule_history_after_decisions(environment: str, card_ids: List[int]) -> Optional[int]:
+    """История оценки закупок, пересчитанных после решений аналитиков, — отдельной задачей (07.12.2026).
+
+    Раньше ряд после решения догоняла страховка раз в сутки (``rm_history_refresh_task``, 14:23), и точка решения
+    появлялась в журнале внешней системы только на следующий день. Задача ставится с задержкой
+    ``RM_HISTORY_AFTER_DECISIONS_SEC``: аналитик часто меняет статусы несколько раз подряд (07.12: отклонил, перевёл
+    «На контроле», вернул за 11 минут), а ряд считает статус на конец дня — последняя задача даёт итоговый ряд.
+
+    Args:
+        environment: Окружение.
+        card_ids: Пересчитанные закупки.
+
+    Returns:
+        Optional[int]: Сколько закупок поставлено; ``None`` — выключено или постановка не удалась.
+    """
+    from configs import settings
+
+    delay = getattr(settings, "RM_HISTORY_AFTER_DECISIONS_SEC", None)
+    if delay is None or not card_ids:
+        return None
+    ids = sorted(set(int(i) for i in card_ids))
+    try:
+        rm_contracts_history_task.apply_async(args=[environment], kwargs={"card_ids": ids},
+                                              queue="risk_monitoring", countdown=int(delay))
+    except Exception as e:  # noqa: BLE001 — ряд догонит rm_history_refresh_task
+        logger.warning(f"История после решений аналитиков не поставлена: {type(e).__name__}: {e}")
+        return None
+    return len(ids)
 
 
 @celery_app.task(bind=True, name="rm_period_task", soft_time_limit=900, time_limit=960)
