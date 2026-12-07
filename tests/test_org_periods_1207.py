@@ -55,6 +55,21 @@ class OrgPeriodsTest(unittest.TestCase):
         self.assertNotIn("resume_entities", sec)
         self.assertTrue(all("evidence" not in r for r in sec["risks"]))
 
+    def test_custom_window(self):
+        """Профиль за произвольный период: только закупки в [since, until], без periods и без delta."""
+        cust = [dict(_contract(i), organisation_id=2, date_public=_ago(d))
+                for i, d in enumerate((30, 100, 200, 500, 600, 900, 1000))]
+        an, heads = self.analyzer(cust)
+        an.include_periods = False
+        res = asyncio.run(an.analyze_ids([2], since=_ago(650), until=_ago(150)))[0]
+        ai = res["ai_analysis"]
+        self.assertEqual(heads, [_ago(650)])
+        self.assertEqual(ai["customer"]["metrics"]["contracts"], 3)   # 200, 500, 600 дней назад
+        self.assertEqual((ai["period"]["since"], ai["period"]["until"], ai["as_of"]),
+                         (_ago(650), _ago(150), _ago(150)))
+        self.assertNotIn("periods", ai)
+        self.assertIsNone(ai["customer"].get("delta"))
+
     def test_disabled(self):
         from unittest import mock
 

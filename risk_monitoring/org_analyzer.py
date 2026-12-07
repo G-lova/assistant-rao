@@ -164,11 +164,15 @@ class OrgAnalyzer:
         cards.sort(key=lambda c: (str(c.get("date_public") or ""), int(c["id"])))
         return list(dict.fromkeys(int(c["id"]) for c in cards if c.get("id") is not None))
 
-    async def analyze_ids(self, org_ids: List[int]) -> List[Dict[str, Any]]:
+    async def analyze_ids(self, org_ids: List[int], since: Optional[str] = None,
+                          until: Optional[str] = None) -> List[Dict[str, Any]]:
         """Аналитика организаций по id.
 
         Args:
             org_ids: id ``risk_monitoring_organisations`` (любая строка группы — по году или дубль).
+            since: Начало периода ``ГГГГ-ММ-ДД`` вместо «сегодня минус ``period_months``» (профиль за произвольный
+                период, ``GET /organisations/{id}/profile``, 07.12.2026).
+            until: Конец периода (включительно): закупки, опубликованные позже, и более поздние жалобы не входят.
 
         Returns:
             List[Dict[str, Any]]: ``organisation_id``, ``canonical_id``, ``status``, баллы секций, ``ai_analysis``.
@@ -176,10 +180,12 @@ class OrgAnalyzer:
         ids = list(dict.fromkeys(int(i) for i in org_ids))
         progress.subject(f"Организации ({len(ids)})")
         rows, targets, result_for = await self._resolve(ids)
-        since = self.since()
+        custom = bool(since or until)
+        since = since or self.since(date.fromisoformat(until) if until else None)
+        self.until = until
         # дополнительные периоды карточки (24 и 36 месяцев, с начала года, 07.12.2026): закупки читаются один раз —
         # за самый длинный период, основной профиль считается по своему окну
-        periods = self.extra_periods()
+        periods = [] if custom else self.extra_periods()
         fetch_since = min([since] + [p["since"] for p in periods])
         async with progress.step(f"чтение закупок заказчиков и контрактов поставщиков с {fetch_since}") as st:
             cust_ids = sorted({int(g["id"]) for t in targets.values() for g in t["customer_rows"]})
@@ -203,7 +209,11 @@ class OrgAnalyzer:
             check_since = (date.today() - timedelta(days=settings.CHECK_LOOKBACK_DAYS)).isoformat()
             self.checks = control_checks.normalize(await self._safe_query("checks_recent.sql", [check_since])) \
                 if "customer" in self.roles else []
-            stored = await self._internal(list(targets))
+            if until:
+                customer_contracts = [c for c in customer_contracts if str(c.get("date_public") or "")[:10] <= until]
+                supplier_contracts = [c for c in supplier_contracts if str(c.get("date_public") or "")[:10] <= until]
+            # профиль за произвольный период не сравнивается с сохранённым за 12 месяцев: изменения балла нет
+            stored = {} if custom else await self._internal(list(targets))
             st["detail"] = f"как заказчик {len(customer_contracts)}, как поставщик {len(supplier_contracts)}, реестр {len(black)}"
 
         done: Dict[int, Dict[str, Any]] = {}
@@ -249,6 +259,9 @@ class OrgAnalyzer:
         ai: Dict[str, Any] = {"organisation": {"canonical_id": cid, "inn": t["inn"], "kpp": t["row"].get("kpp"),
                                                "name": name, "rows": sorted(int(g["id"]) for g in t["customer_rows"])},
                               "period": {"since": since, "months": self.period_months}}
+        until = getattr(self, "until", None)
+        if until:
+            ai["period"]["until"] = until
         summary: Dict[str, Any] = {}
         from risk_monitoring import resume_entities
 
@@ -260,9 +273,9 @@ class OrgAnalyzer:
             mine = [c for c in customer_contracts if c.get("organisation_id") is not None and int(c["organisation_id"]) in ids]
             if mine:
                 sec = org_profile.customer_section(mine, black, settings, org_profile.previous_customer_score(prev),
-                                                   complaint_items=org_profile.complaints(
+                                                   complaint_items=self._until(org_profile.complaints(
                                                        getattr(self, "complaint_rows", []), t["inn"], "customer",
-                                                       [c.get("number") for c in mine]),
+                                                       [c.get("number") for c in mine])),
                                                    check_metrics=control_checks.customer_metrics(
                                                        getattr(self, "checks", []), t["inn"],
                                                        [c.get("number") for c in mine]))
@@ -277,7 +290,7 @@ class OrgAnalyzer:
             mine = [c for c in supplier_contracts if str(c.get("supplier_inn") or "").strip() == t["inn"]]
             sup_black = [b for b in black if str(b.get("inn") or "").strip() == t["inn"]]
             sup_rnp = [e for e in rnp if str(e.get("inn") or "").strip() == t["inn"]]
-            filed = org_profile.complaints(getattr(self, "complaint_rows", []), t["inn"], "supplier")
+            filed = self._until(org_profile.complaints(getattr(self, "complaint_rows", []), t["inn"], "supplier"))
             if mine or sup_black or sup_rnp or filed:
                 sec = org_profile.supplier_section(mine, sup_black, t["inn"], settings,
                                                    (prev.get("supplier") or {}).get("score"), rnp=sup_rnp,
@@ -296,7 +309,7 @@ class OrgAnalyzer:
                                            {"org_resume": PROMPT_VERSION} if self.llm else {})
         pipeline["schema_version"] = org_profile.SCHEMA_VERSION
         ai["pipeline"] = pipeline
-        ai["as_of"] = date.today().isoformat()   # дата состояния профиля (01.12.2026) — для истории Псвод на дашбордах
+        ai["as_of"] = until or date.today().isoformat()   # дата состояния профиля (01.12.2026) — для истории Псвод на дашбордах
         result = {"status": "done" if (ai.get("customer") or ai.get("supplier")) else "no_data", "pushed": False,
                   **summary, "ai_analysis": ai}
         if self.push_results and result["status"] == "done":
@@ -484,6 +497,11 @@ class OrgAnalyzer:
         except Exception as e:  # noqa: BLE001
             logger.warning(f"Прошлые результаты организаций не получены: {type(e).__name__}: {e}")
             return {}
+
+    def _until(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Жалобы с датой не позже конца периода (``until``; без него — все)."""
+        until = getattr(self, "until", None)
+        return [c for c in items if str(c.get("date") or "")[:10] <= until] if until else items
 
     def extra_periods(self, today: Optional[date] = None) -> List[Dict[str, Any]]:
         """Дополнительные периоды профиля для фильтра карточки организации (07.12.2026).
