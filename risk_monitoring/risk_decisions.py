@@ -341,3 +341,30 @@ def add_status_dates(events: Dict[int, Dict[Row, List[Tuple[str, Optional[int], 
         if key not in evs:
             evs[key] = [(day, PENDING, st)]
     return events
+
+
+def file_statuses_on(statuses: Dict[Tuple[int, str], int],
+                     events: Optional[Dict[Row, List[Tuple[str, Optional[int], int]]]],
+                     day: str) -> Dict[Tuple[int, str], int]:
+    """Статусы строк рисков файлов на конец дня ``day`` — для сборки закупки на дату (07.12.2026).
+
+    ``build_contract_analysis`` снимает риски документа по статусу его строки (``file_risk_statuses.sql``: «Отклонён»,
+    «Не относится»). В истории это текущие статусы — решение 07.12 снимало риск на всех датах ряда. Строки с записями в
+    журнале смен получают статус на дату (:func:`entry_on`), остальные — текущий.
+
+    Args:
+        statuses: ``(file_id, rule_id) → статус`` — текущие.
+        events: Смены статуса строк закупки (:func:`group_events`).
+        day: ``ГГГГ-ММ-ДД``.
+
+    Returns:
+        Dict[Tuple[int, str], int]: Статусы на дату (копия).
+    """
+    out = dict(statuses or {})
+    file_events = {k: v for k, v in (events or {}).items() if k[0] == "file"}
+    if not file_events:
+        return out
+    rows = (entry_on(None, file_events, day) or {}).get("rows") or {}
+    for (scope, sid, code), st in rows.items():
+        out[(sid, code)] = st
+    return out

@@ -91,6 +91,43 @@ class HistoryDecisionTest(unittest.TestCase):
         self.assertNotIn("DOC-004", series["2024-11-25"]["risk_codes"])
 
 
+class FileStatusOnDateTest(unittest.TestCase):
+    """Решение по строке документа снимает риск только с его дня (stage, закупка 2065, 07.12.2026)."""
+
+    FILE_EVENT = {"contract_id": 26, "scope_type": "file", "scope_id": 10, "rule_id": "DOC-004", "from_status": "0",
+                  "to_status": "2", "created_at": "2024-11-20 11:34:39"}
+
+    def test_statuses_on(self):
+        ev = rd.group_events([self.FILE_EVENT])[26]
+        cur = {(10, "DOC-004"): 2, (11, "DOC-005"): 1}
+        self.assertEqual(rd.file_statuses_on(cur, ev, "2024-11-19"), {(10, "DOC-004"): 0, (11, "DOC-005"): 1})
+        self.assertEqual(rd.file_statuses_on(cur, ev, "2024-11-20"), cur)
+        self.assertEqual(rd.file_statuses_on(cur, None, "2024-11-19"), cur)
+
+    def test_history(self):
+        """Строка документа отклонена 20.11: до 20.11 риск документа в балле, с 20.11 — нет."""
+        from tests.test_rm_as_of_1130 import HistoryTest
+
+        an = HistoryTest().analyzer()
+        base_query = an._query
+
+        async def query(name, head=(), **lists):
+            if name == "file_risk_statuses.sql":
+                return [{"file_id": 10, "rule_id": "DOC-004", "status": 2}]
+            if name == "risk_decisions.sql":
+                return [{"contract_id": 26, "scope_type": "file", "scope_id": 10, "rule_id": "DOC-004", "status": 2}]
+            if name == "risk_decision_events.sql":
+                return [dict(self.FILE_EVENT)]
+            return await base_query(name, head, **lists)
+
+        an._query = query
+        res = asyncio.run(an.history([26], until="2024-11-30", include_series=True))
+        series = {s["as_of"]: s for s in res[0]["series"]}
+        self.assertIn("DOC-004", series["2024-11-12"]["risk_codes"])
+        self.assertNotIn("DOC-004", series["2024-11-20"]["risk_codes"])
+        self.assertNotIn("DOC-004", series["2024-11-25"]["risk_codes"])
+
+
 class PushTest(unittest.TestCase):
     """Точки и пакеты PUT."""
 

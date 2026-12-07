@@ -563,16 +563,20 @@ class ContractAnalyzer:
         prev: Dict[str, Any] = {}
         series: List[Dict[str, Any]] = []
         base: Optional[Tuple[Dict[str, Any], Dict[str, Any]]] = None
+        base_statuses: Optional[Dict[Tuple[int, str], int]] = None
         for d in dates:
-            if reasons[d] == "eis" or base is None:
+            # статусы строк рисков файлов на дату: «Отклонён» / «Не относится» снимают риск документа при сборке
+            st_on = risk_decisions.file_statuses_on(statuses, events, d.isoformat())
+            if reasons[d] == "eis" or base is None or st_on != base_statuses:
+                base_statuses = st_on
                 inp = as_of.inputs_on(item, d, getattr(self, "checks", None) or [])
                 ds = inp["card"]["dataset"]
                 inn = str((ds.get("supplier") or {}).get("post_inn") or "").strip()
                 if texts:
-                    cp.drop_absence_contradicted(inp["files"], texts, statuses)
+                    cp.drop_absence_contradicted(inp["files"], texts, st_on)
                 built = cp.build_contract_analysis(card=inp["card"], files=inp["files"], xmls=inp["xmls"],
                                                    values=inp["values"], black=black_by_inn.get(inn, []) if inn else [],
-                                                   statuses=statuses,
+                                                   statuses=st_on,
                                                    previous_score=(prev.get("profile") or {}).get("score"),
                                                    supplier_counts=None, rnp=rnp_by_inn.get(inn, []) if inn else [],
                                                    checks=inp["checks"], on=d)
