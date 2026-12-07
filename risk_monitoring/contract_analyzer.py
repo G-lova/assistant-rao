@@ -596,7 +596,10 @@ class ContractAnalyzer:
             snap = snapshots.contract_snapshot(ai_like)
             if snap is not None:
                 snap.update(as_of=d.isoformat(), source="history", reason=reasons[d],
-                            approximations=inp["approximations"],
+                            # решения по датам журнала смен (06.12.2026); без записей — текущие
+                            approximations=[("analyst_decisions_by_date" if events else a)
+                                            if a == "analyst_decisions_current" else a
+                                            for a in inp["approximations"]],
                             removed_sections=inp["removed"], files=len(inp["files"]), xml=len(inp["xmls"]))
                 series.append(snap)
             prev = built
