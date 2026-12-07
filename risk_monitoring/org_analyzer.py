@@ -183,7 +183,7 @@ class OrgAnalyzer:
         custom = bool(since or until)
         since = since or self.since(date.fromisoformat(until) if until else None)
         self.until = until
-        # дополнительные периоды карточки (24 и 36 месяцев, с начала года, 07.12.2026): закупки читаются один раз —
+        # дополнительные периоды карточки (с начала года, ORG_EXTRA_PERIODS, 07.12.2026): закупки читаются один раз —
         # за самый длинный период, основной профиль считается по своему окну
         periods = [] if custom else self.extra_periods()
         fetch_since = min([since] + [p["since"] for p in periods])

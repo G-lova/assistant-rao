@@ -37,11 +37,23 @@ class OrgPeriodsTest(unittest.TestCase):
         an._query = query
         return an, heads
 
+    def test_default_ytd_only(self):
+        """По умолчанию (07.12.2026) — только «с начала года»; 24 и 36 месяцев не считаются."""
+        an, heads = self.analyzer([dict(_contract(1), organisation_id=2, date_public=_ago(30))])
+        ai = asyncio.run(an.analyze_ids([2]))[0]["ai_analysis"]
+        self.assertEqual(set(ai.get("periods") or {}) - {"ytd"}, set())
+
     def test_periods(self):
+        """Механизм периодов: 24 и 36 месяцев, если включить их в ORG_EXTRA_PERIODS."""
+        from unittest import mock
+
+        from configs import settings
+
         cust = [dict(_contract(i), organisation_id=2, date_public=_ago(d))
                 for i, d in enumerate((30, 100, 200, 500, 600, 900, 1000))]
         an, heads = self.analyzer(cust)
-        ai = asyncio.run(an.analyze_ids([2]))[0]["ai_analysis"]
+        with mock.patch.object(settings, "ORG_EXTRA_PERIODS", ("24", "36", "ytd")):
+            ai = asyncio.run(an.analyze_ids([2]))[0]["ai_analysis"]
         # закупки читаются один раз — с начала самого длинного периода (36 месяцев)
         self.assertEqual(heads, [(date.today() - timedelta(days=round(30.44 * 36))).isoformat()])
         self.assertEqual(ai["customer"]["metrics"]["contracts"], 3)
