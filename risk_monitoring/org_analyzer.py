@@ -43,6 +43,31 @@ def _key_customer(r: Dict[str, Any]) -> Tuple[str, str]:
     return (str(r.get("inn") or "").strip(), str(r.get("kpp") or "").strip())
 
 
+def earliest_since(until: str, months: int = 60) -> str:
+    """Самое раннее начало периода профиля организации при конце ``until`` (07.12.2026).
+
+    Период — не длиннее ``months`` календарных месяцев вместе с днём конца: при конце 30.06.2026 начало не раньше
+    01.07.2021 (так же даты проверяет карточка организации на дашбордах). Если такого дня в месяце нет (конец
+    31.03 → 31.02), берётся последний день месяца.
+
+    Args:
+        until: Конец периода ``ГГГГ-ММ-ДД``.
+        months: Длина периода, месяцев.
+
+    Returns:
+        str: Дата ``ГГГГ-ММ-ДД``.
+    """
+    import calendar
+    from datetime import date as _date, timedelta as _td
+
+    u = _date.fromisoformat(until)
+    # тот же день на months месяцев раньше, затем следующий день: [since, until] — ровно months месяцев
+    y, m = divmod(u.year * 12 + (u.month - 1) - months, 12)
+    m += 1
+    d = min(u.day, calendar.monthrange(y, m)[1])
+    return (_date(y, m, d) + _td(days=1)).isoformat()
+
+
 def in_window(rows: List[Dict[str, Any]], since: str) -> List[Dict[str, Any]]:
     """Закупки, опубликованные не раньше ``since``. Строка без ``date_public`` остаётся: SQL уже отобрал её по
     периоду (``customer_contracts.sql`` / ``supplier_contracts.sql``)."""

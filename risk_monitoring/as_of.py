@@ -14,7 +14,8 @@
 
 Что остаётся текущим и честно помечается в срезе (``approximations``): значения правил внешней системы,
 сведения карточки внутри раздела (цена после доп. соглашений), решения аналитиков, перепроверка правил моделью
-(берётся из текущего результата), сравнение с похожими закупками.
+(берётся из текущего результата), сравнение с похожими закупками (FIN-001, текущий набор похожих закупок) и
+контракты заказчика по поставщикам (BEH-006, ``supplier_counts_current``).
 
 Чистые функции; сборку по датам выполняет :meth:`risk_monitoring.contract_analyzer.ContractAnalyzer.history`.
 """
@@ -210,7 +211,7 @@ def inputs_on(item: Dict[str, Any], on: date, checks: Sequence[Dict[str, Any]] =
     ds_on, removed = dataset_on(ds, all_groups, groups_on)
     values, rules_dropped = values_on(item.get("values"), all_groups, groups_on)
     card["dataset"] = ds_on
-    approx = ["rule_values_current", "analyst_decisions_current", "rule_checks_from_current", "benchmark_skipped"]
+    approx = ["rule_values_current", "analyst_decisions_current", "rule_checks_from_current", "benchmark_current"]
     if undated:
         approx.append(f"undated_files:{undated}")
     # разделы, которые датировать нечем (нет XML их группы), но в карточке они заполнены — сведения текущие;
