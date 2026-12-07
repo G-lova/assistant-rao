@@ -44,6 +44,22 @@ class DecisionsOnDateTest(unittest.TestCase):
                                                                "status_changed_at": "2024-11-25 00:00:00"}])
         self.assertEqual(both[26][("contract", 26, "DOC-004")], [("2024-11-20", 0, 2)])
 
+    def test_labels_without_codes(self):
+        """Записи stage до 09.11.2026: в meta только подписи «from» / «to»."""
+        ev = rd.group_events([{"contract_id": 1399, "scope_type": "file", "scope_id": 7, "rule_id": "DOC-005",
+                               "from_label": "На рассмотрении", "to_label": "На контроле",
+                               "created_at": "2026-10-01 14:55:56"},
+                              {"contract_id": 1399, "scope_type": "file", "scope_id": 7, "rule_id": "DOC-001",
+                               "from_label": "Подтверждён", "to_label": "На рассмотрении",
+                               "created_at": "2026-10-01 14:50:10"},
+                              {"contract_id": 1399, "scope_type": "file", "scope_id": 7, "rule_id": "DOC-001",
+                               "from_label": "На рассмотрении", "to_label": "Подтверждён",
+                               "created_at": "2026-10-01 14:49:55"}])
+        self.assertEqual(ev[1399][("file", 7, "DOC-005")], [("2026-10-01", 0, 3)])
+        # порядок — по времени, не по строкам выгрузки: подтвердили и тут же вернули на рассмотрение
+        self.assertEqual(ev[1399][("file", 7, "DOC-001")], [("2026-10-01", 0, 1), ("2026-10-01", 1, 0)])
+        self.assertEqual(rd.entry_on(None, ev[1399], "2026-10-01")["rows"][("file", 7, "DOC-001")], 0)
+
     def test_no_events_keeps_current(self):
         self.assertIs(rd.entry_on(self.entry[26], None, "2024-11-01"), self.entry[26])
 

@@ -241,6 +241,19 @@ def _day(v: Any) -> Optional[str]:
     return s[:10] if len(s) >= 10 and s[4] == "-" else None
 
 
+# подписи статусов в meta журнала смен (записи без from_status / to_status — stage, до 09.11.2026)
+STATUS_LABELS = {"на рассмотрении": PENDING, "подтверждён": CONFIRMED, "подтвержден": CONFIRMED,
+                 "отклонён": REJECTED, "отклонен": REJECTED, "на контроле": 3, "устранён": 4, "устранен": 4}
+
+
+def _status(code: Any, label: Any) -> Optional[int]:
+    """Код статуса из ``to_status`` / ``from_status`` или, если его нет, из подписи (``to`` / ``from``)."""
+    v = _int(code)
+    if v is not None:
+        return v
+    return STATUS_LABELS.get(str(label or "").strip().lower())
+
+
 def group_events(rows: Iterable[Dict[str, Any]]) -> Dict[int, Dict[Row, List[Tuple[str, Optional[int], int]]]]:
     """Смены статуса строк рисков (``risk_decision_events.sql``) по закупкам.
 
@@ -257,13 +270,15 @@ def group_events(rows: Iterable[Dict[str, Any]]) -> Dict[int, Dict[Row, List[Tup
     """
     out: Dict[int, Dict[Row, List[Tuple[str, Optional[int], int, str]]]] = {}
     for r in rows or []:
-        cid, sid, to = _int(r.get("contract_id")), _int(r.get("scope_id")), _int(r.get("to_status"))
+        cid, sid = _int(r.get("contract_id")), _int(r.get("scope_id"))
+        to = _status(r.get("to_status"), r.get("to_label"))
         day, code = _day(r.get("created_at")), r.get("rule_id")
         if cid is None or sid is None or to is None or not day or not code:
             continue
         key = (str(r.get("scope_type") or "file"), sid, code)
         stamp = str(r.get("created_at"))
-        out.setdefault(cid, {}).setdefault(key, []).append((day, _int(r.get("from_status")), to, stamp))
+        out.setdefault(cid, {}).setdefault(key, []).append(
+            (day, _status(r.get("from_status"), r.get("from_label")), to, stamp))
     return {cid: {k: [(d, f, t) for d, f, t, _ in sorted(v, key=lambda x: x[3])] for k, v in rows_.items()}
             for cid, rows_ in out.items()}
 

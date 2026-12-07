@@ -6,6 +6,9 @@
 SELECT r.risk_monitoring_contract_id AS contract_id, r.scope_type, r.scope_id, r.rule_id,
        JSON_UNQUOTE(JSON_EXTRACT(e.meta, '$.from_status')) AS from_status,
        JSON_UNQUOTE(JSON_EXTRACT(e.meta, '$.to_status')) AS to_status,
+       -- записи до 09.11.2026 без кодов статуса: только подписи «from» / «to» (stage)
+       JSON_UNQUOTE(JSON_EXTRACT(e.meta, '$.from')) AS from_label,
+       JSON_UNQUOTE(JSON_EXTRACT(e.meta, '$.to')) AS to_label,
        e.created_at
 FROM risk_monitoring_document_risk_events e
 JOIN risk_monitoring_document_risks r ON r.id = e.risk_monitoring_document_risk_id
