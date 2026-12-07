@@ -166,5 +166,48 @@ class MoreFlagsTest(unittest.TestCase):
         self.assertEqual(ps.flags([], rnp=[{"id": 5}])["rnp"]["status"], "included")
 
 
+class RnpBasisTest(unittest.TestCase):
+    """Основание для РНП по стороне одностороннего отказа (07.12.2026)."""
+
+    @staticmethod
+    def refusal(side=None, xid=1, at="2026-06-01"):
+        x = xml(xid, "CON-009", "contractProcedureUnilateralRefusal", at)
+        if side:
+            x["event"]["refusal_side"] = side
+        return x
+
+    def test_by_side(self):
+        f = ps.flags([self.refusal("customer")], stage="terminated")
+        self.assertEqual((f["rnp"]["basis"], f["rnp"]["title"]),
+                         ("customer_refusal", "Возможно включение в РНП: односторонний отказ заказчика"))
+        self.assertNotIn("rnp", ps.flags([self.refusal("supplier")], stage="terminated"))
+        self.assertEqual(ps.flags([self.refusal()], stage="terminated")["rnp"]["basis"], "refusal_side_unknown")
+
+    def test_cancelled_refusal(self):
+        cancel = xml(2, "CON-008", "contractProcedureUnilateralRefusalCancel", "2026-06-05")
+        self.assertNotIn("rnp", ps.flags([self.refusal("customer"), cancel], stage="execution"))
+
+    def test_evasion_wins_unknown(self):
+        f = ps.flags([xml(1, "PUR-013", "epProtocolEvasion", "2026-04-20"), self.refusal(None, 2)])
+        self.assertEqual(f["rnp"]["basis"], "evasion")
+
+
+class RefusalSideTest(unittest.TestCase):
+    """Сторона отказа в теле XML."""
+
+    def test_side(self):
+        from risk_monitoring import xml_events as xe
+
+        tag = "contractProcedureUnilateralRefusal"
+        self.assertEqual(xe.refusal_side(tag, {"decision": {"info": "Решение заказчика об одностороннем отказе "
+                                                                      "от исполнения контракта"}}), "customer")
+        self.assertEqual(xe.refusal_side(tag, {"info": "Решение поставщика (подрядчика, исполнителя) об "
+                                                       "одностороннем отказе"}), "supplier")
+        self.assertEqual(xe.refusal_side(tag, {"refusal": {"initiator": "CUSTOMER"}}), "customer")
+        # данные поставщика есть и в решении заказчика — сторону по ним не определяем
+        self.assertIsNone(xe.refusal_side(tag, {"supplierInfo": {"INN": "7700000000"}}))
+        self.assertIsNone(xe.refusal_side("contractProcedure", {"initiator": "S"}))
+
+
 if __name__ == "__main__":
     unittest.main()

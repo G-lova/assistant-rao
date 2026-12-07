@@ -44,7 +44,8 @@
 * ``claims`` — претензионная переписка по контракту (число и последняя дата); итога переписки в ЕИС нет —
   признак держится, пока стадия не конечная;
 * ``rnp`` — реестр недобросовестных поставщиков после уклонения победителя или одностороннего отказа заказчика:
-  ``included`` — поставщик найден в РНП (``rnp_entries``), ``expected`` — основание есть, записи в РНП (пока) нет.
+  ``included`` — поставщик найден в РНП (``rnp_entries``), ``expected`` — основание есть, записи в РНП (пока) нет
+  (:func:`rnp_basis`: отказ поставщика и отменённый отказ основанием не считаются, 07.12.2026).
 
 События берутся из всех версий XML закупки по дате события: обратимые переходы (возобновление после отмены,
 снятие приостановки) учитываются.
@@ -128,6 +129,7 @@ def timeline(xmls: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
         out.append({"code": code, "tag": tag, "at": str(ev.get("event_at") or x.get("exact_date") or "")[:19],
                     "action": str(ev.get("suspension_action") or "").upper() or None,
                     "complaint_result": ev.get("complaint_result"), "complaint_number": ev.get("complaint_number"),
+                    "refusal_side": ev.get("refusal_side"),
                     "xml_id": x.get("id"),
                     "version": x.get("eis_version")})
     out.sort(key=lambda e: (e["at"], int(e.get("version") or 0), int(e.get("xml_id") or 0)))
@@ -290,10 +292,54 @@ def flags(xmls: Sequence[Dict[str, Any]], stage: Optional[str] = None, checks: S
     if claims and not final:
         out["claims"] = {"count": len(claims), "last": claims[-1]["at"][:10] or None,
                          "title": "Претензионная переписка по контракту"}
-    basis = [e for e in events if e["code"] in EVASION_CODES or e["tag"] in REFUSAL_TAGS]
     if rnp:
         out["rnp"] = {"status": "included", "count": len(rnp), "title": "Поставщик в реестре недобросовестных поставщиков"}
-    elif basis:
-        out["rnp"] = {"status": "expected", "since": basis[-1]["at"][:10] or None,
-                      "title": "Основание для включения в РНП (уклонение или односторонний отказ)"}
+    else:
+        basis = rnp_basis(events)
+        if basis:
+            out["rnp"] = basis
     return out
+
+
+RNP_TITLES = {
+    "evasion": "Возможно включение в РНП: уклонение победителя от заключения контракта",
+    "customer_refusal": "Возможно включение в РНП: односторонний отказ заказчика",
+    "refusal_side_unknown": "Возможно включение в РНП: односторонний отказ (сторона в XML не определена)",
+}
+
+
+def rnp_basis(events: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Основание для включения поставщика в РНП по событиям ЕИС (07.12.2026).
+
+    Признак ставит сервис, в ЕИС его нет; решение о включении принимает ФАС, поэтому это «возможно включение»:
+
+    * уклонение победителя от заключения контракта (``EVASION_CODES``);
+    * односторонний отказ **заказчика** (ч. 16 ст. 95 44-ФЗ), не отменённый позже. Отказ поставщика (ч. 19 ст. 95)
+      к РНП не ведёт и основанием не считается; сторона — ``event.refusal_side`` из XML
+      (:func:`xml_events.refusal_side`); не определена (XML разобран до 07.12.2026 или в документе её нет) —
+      основание со своей подписью ``refusal_side_unknown``.
+
+    Args:
+        events: События закупки (:func:`timeline`) с ``refusal_side``.
+
+    Returns:
+        Optional[Dict[str, Any]]: ``status`` = ``expected``, ``basis``, ``since``, ``title`` или ``None``.
+    """
+    found: List[Tuple[str, str]] = []
+    for i, e in enumerate(events):
+        if e["code"] in EVASION_CODES:
+            found.append((e["at"], "evasion"))
+        elif e["tag"] in REFUSAL_TAGS:
+            # отменённое позже решение основанием не считается
+            if any(x["tag"] in REFUSAL_CANCEL_TAGS for x in events[i + 1:]):
+                continue
+            side = e.get("refusal_side")
+            if side == "supplier":
+                continue
+            found.append((e["at"], "customer_refusal" if side == "customer" else "refusal_side_unknown"))
+    if not found:
+        return None
+    # определённое основание важнее неопределённого
+    sure = [f for f in found if f[1] != "refusal_side_unknown"]
+    at, basis = (sure or found)[-1]
+    return {"status": "expected", "basis": basis, "since": at[:10] or None, "title": RNP_TITLES[basis]}
