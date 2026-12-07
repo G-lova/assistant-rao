@@ -181,3 +181,21 @@ class PushTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HistoryAfterDecisionsTest(unittest.TestCase):
+    """История закупок после пересчёта по решениям — задачей с задержкой (07.12.2026)."""
+
+    def test_scheduled_with_countdown(self):
+        from unittest import mock
+
+        from configs import settings
+        from tests.stubs import stubbed_import
+
+        with stubbed_import("risk_monitoring.tasks") as t:
+            with mock.patch.object(t.rm_contracts_history_task, "apply_async") as aa:
+                self.assertEqual(t._schedule_history_after_decisions("stage", [7, 3, 7]), 2)
+                aa.assert_called_once_with(args=["stage"], kwargs={"card_ids": [3, 7]}, queue="risk_monitoring",
+                                           countdown=settings.RM_HISTORY_AFTER_DECISIONS_SEC)
+            with mock.patch.object(settings, "RM_HISTORY_AFTER_DECISIONS_SEC", None):
+                self.assertIsNone(t._schedule_history_after_decisions("stage", [7]))
