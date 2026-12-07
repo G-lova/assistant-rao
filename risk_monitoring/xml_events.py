@@ -549,12 +549,44 @@ REFUSAL_CUSTOMER_TEXT_RE = re.compile(r"(решени\w*|отказ\w*)\s+зак
                                       r"refusalCustomer", re.I)
 
 
+REFUSAL_REASON_CUSTOMER_RE = re.compile(r"вин\w*\s+(поставщик|подрядчик|исполнител)|по\s+инициативе\s+заказчик|"
+                                        r"заказчик\w*\s+принят\w*\s+решени", re.I)
+REFUSAL_REASON_SUPPLIER_RE = re.compile(r"вин\w*\s+заказчик|по\s+инициативе\s+(поставщик|подрядчик|исполнител)|"
+                                        r"(поставщик|подрядчик|исполнител)\w*\s+принят\w*\s+решени", re.I)
+
+
+def _norm_name(v: Any) -> str:
+    """Наименование для сравнения: только буквы и цифры, верхний регистр."""
+    return re.sub(r"[^0-9A-ZА-ЯЁ]", "", str(v or "").upper())
+
+
+def _participant_names(body: Dict[str, Any]) -> List[str]:
+    """Наименования участника контракта из ``commonInfo/participantInfo`` (юрлицо — полное и фирменное, физлицо и
+    ИП — фамилия, имя, отчество)."""
+    part = (body.get("commonInfo") or {}).get("participantInfo") or {}
+    out = []
+    for _, k, v in walk(part):
+        if k in ("fullName", "firmName", "shortName") and isinstance(v, str):
+            out.append(v)
+    for _, k, v in walk(part):
+        if k == "nameInfo" and isinstance(v, dict):
+            out.append(" ".join(str(v.get(x) or "") for x in ("lastName", "firstName", "middleName")))
+    return [n for n in (_norm_name(x) for x in out) if n]
+
+
 def refusal_side(tag: str, body: Dict[str, Any]) -> Optional[str]:
     """Сторона одностороннего отказа от исполнения контракта: ``customer`` / ``supplier`` / ``None`` (не определена).
 
-    Порядок: имя поля-инициатора (``initiator``, ``decisionMaker``, ``refusalSide`` …) и его значение; формулировки
-    «решение заказчика / поставщика (подрядчика, исполнителя) об одностороннем отказе» в тексте и именах полей. Точной схемы
-    ЕИС для решения поставщика у нас нет — неопределённая сторона не превращается в «заказчика».
+    Схема ЕИС ``contractProcedureUnilateralRefusal`` (URTypes, 16.3; выгрузка Москвы 26.10.2026, 20 решений) поля
+    «кто принял решение» не содержит. В ``commonInfo/participantInfo`` — всегда поставщик (участник контракта), в
+    ``printFormFieldsInfo/recipientName`` — получатель решения. Признаки по порядку:
+
+    1. ``commonInfo/terminationReason``: «По вине поставщика», «Заказчиком принято решение …», «по инициативе
+       Заказчика» — заказчик; «по вине заказчика», «по инициативе поставщика» — поставщик;
+    2. получатель — сам поставщик (``recipientName`` совпадает с наименованием из ``participantInfo``) — решение
+       заказчика; получатель другой (заказчик) — решение поставщика;
+    3. поле-инициатор (``initiator``, ``decisionMaker`` …) и формулировки «решение заказчика / поставщика
+       (подрядчика, исполнителя) об одностороннем отказе» в тексте.
 
     Args:
         tag: Тег документа.
@@ -565,6 +597,16 @@ def refusal_side(tag: str, body: Dict[str, Any]) -> Optional[str]:
     """
     if not REFUSAL_TAG_RE.search(tag or ""):
         return None
+    reason = str((body.get("commonInfo") or {}).get("terminationReason") or "")
+    if REFUSAL_REASON_CUSTOMER_RE.search(reason) and not REFUSAL_REASON_SUPPLIER_RE.search(reason):
+        return "customer"
+    if REFUSAL_REASON_SUPPLIER_RE.search(reason) and not REFUSAL_REASON_CUSTOMER_RE.search(reason):
+        return "supplier"
+    recipient = _norm_name(_first(body, ["recipientName"]))
+    names = _participant_names(body)
+    if recipient and names:
+        same = any(n == recipient or n.startswith(recipient) or recipient.startswith(n) for n in names)
+        return "customer" if same else "supplier"
     for path, key, val in walk(body):
         if isinstance(val, (dict, list)) or val in (None, ""):
             continue

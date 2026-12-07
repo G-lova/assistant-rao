@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- Решение поставщика об одностороннем отказе (синтетический образец по структуре выгрузки ЕИС, Москва, 26.10.2026; данные обезличены) -->
+<ns3:export xmlns:ns3="http://zakupki.gov.ru/oos/export/1" xmlns:ns4="http://zakupki.gov.ru/oos/common/1" xmlns:ns12="http://zakupki.gov.ru/oos/URTypes/1">
+    <ns3:contractProcedureUnilateralRefusal schemeVersion="16.3">
+        <ns12:uuid>00000000000000000000000000000001</ns12:uuid>
+        <ns12:commonInfo>
+            <ns12:regNumber>1773422302826000152</ns12:regNumber>
+            <ns12:participantInfo>
+                <ns4:individualPersonRFInfo>
+                    <ns4:nameInfo>
+                        <ns4:lastName>ИВАНОВА</ns4:lastName>
+                        <ns4:firstName>АННА</ns4:firstName>
+                        <ns4:middleName>ПЕТРОВНА</ns4:middleName>
+                    </ns4:nameInfo>
+                    <ns4:INN>000000000000</ns4:INN>
+                    <ns4:isIP>true</ns4:isIP>
+                </ns4:individualPersonRFInfo>
+            </ns12:participantInfo>
+            <ns12:docType>
+                <ns4:code>REF</ns4:code>
+                <ns4:name>Решение об одностороннем отказе</ns4:name>
+            </ns12:docType>
+            <ns12:noticeNum>31-13</ns12:noticeNum>
+            <ns12:estimatedEffectiveDate>2026-11-06+03:00</ns12:estimatedEffectiveDate>
+            <ns12:terminationReason>Неоднократное нарушение сроков оплаты</ns12:terminationReason>
+            <ns12:signDT>2026-10-26T10:27:01+03:00</ns12:signDT>
+            <ns12:docPublishDate>2026-10-26T10:27:03+03:00</ns12:docPublishDate>
+        </ns12:commonInfo>
+        <ns12:printFormFieldsInfo>
+            <ns12:recipientName>ГБУЗ «ТЕСТОВАЯ БОЛЬНИЦА»</ns12:recipientName>
+        </ns12:printFormFieldsInfo>
+    </ns3:contractProcedureUnilateralRefusal>
+</ns3:export>

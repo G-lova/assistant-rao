@@ -162,7 +162,7 @@ class MoreFlagsTest(unittest.TestCase):
         f = ps.flags([xml(1, "CON-009", "claimsCorrespondenceNotice", "2026-06-01"),
                       xml(2, "CON-009", "claimsCorrespondenceNotice", "2026-06-07")], stage="execution")
         self.assertEqual((f["claims"]["count"], f["claims"]["last"]), (2, "2026-06-07"))
-        self.assertEqual(ps.flags([xml(1, "PUR-013", "epProtocolEvasion", "2026-04-20")])["rnp"]["status"], "expected")
+        self.assertEqual(ps.flags([xml(1, "PUR-013", "epProtocolDeviation", "2026-04-20")])["rnp"]["status"], "expected")
         self.assertEqual(ps.flags([], rnp=[{"id": 5}])["rnp"]["status"], "included")
 
 
@@ -188,8 +188,14 @@ class RnpBasisTest(unittest.TestCase):
         self.assertNotIn("rnp", ps.flags([self.refusal("customer"), cancel], stage="execution"))
 
     def test_evasion_wins_unknown(self):
-        f = ps.flags([xml(1, "PUR-013", "epProtocolEvasion", "2026-04-20"), self.refusal(None, 2)])
+        f = ps.flags([xml(1, "PUR-013", "epProtocolDeviation", "2026-04-20"), self.refusal(None, 2)])
         self.assertEqual(f["rnp"]["basis"], "evasion")
+
+    def test_evasion_kinds(self):
+        """Протокол отказа заказчика от заключения контракта — не основание; отменённое уклонение — тоже."""
+        self.assertNotIn("rnp", ps.flags([xml(1, "PUR-013", "epProtocolEvasion", "2026-08-03")]))
+        self.assertNotIn("rnp", ps.flags([xml(1, "PUR-013", "epProtocolDeviation", "2026-08-03"),
+                                          xml(2, "PUR-013", "epProtocolEvDevCancel", "2026-08-13")]))
 
 
 class RefusalSideTest(unittest.TestCase):
@@ -207,6 +213,23 @@ class RefusalSideTest(unittest.TestCase):
         # данные поставщика есть и в решении заказчика — сторону по ним не определяем
         self.assertIsNone(xe.refusal_side(tag, {"supplierInfo": {"INN": "7700000000"}}))
         self.assertIsNone(xe.refusal_side("contractProcedure", {"initiator": "S"}))
+
+    def test_eis_samples(self):
+        """Схема ЕИС 16.3: получатель решения — сам поставщик → отказ заказчика; получатель другой → поставщика;
+        «По вине поставщика» в terminationReason → заказчика."""
+        from pathlib import Path
+
+        from risk_monitoring import xml_events as xe
+
+        data = Path(__file__).parent / "data" / "rm"
+        for name, side in (("unilateral_refusal_customer.xml", "customer"),
+                           ("unilateral_refusal_supplier.xml", "supplier")):
+            tag, _, body = xe.parse_xml((data / name).read_bytes())
+            self.assertEqual(xe.refusal_side(tag, body), side, name)
+            self.assertEqual(xe.extract_facts(tag, body).get("refusal_side"), side, name)
+        tag, _, body = xe.parse_xml((data / "unilateral_refusal_supplier.xml").read_bytes())
+        body["commonInfo"]["terminationReason"] = "По вине поставщика"
+        self.assertEqual(xe.refusal_side(tag, body), "customer")
 
 
 if __name__ == "__main__":

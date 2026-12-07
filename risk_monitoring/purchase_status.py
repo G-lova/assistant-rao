@@ -79,6 +79,13 @@ REFUSAL_TAGS = {"contractProcedureUnilateralRefusal", "parContractProcedureUnila
 REFUSAL_CANCEL_TAGS = {"contractProcedureUnilateralRefusalCancel", "parContractProcedureUnilateralRefusalCancel"}
 CLAIM_TAGS = {"claimsCorrespondenceNotice", "parClaimsCorrespondenceNotice"}
 EVASION_CODES = {"PUR-013", "CON-012"}
+# Основание РНП по уклонению — только протокол (акт, уведомление) признания участника уклонившимся (07.12.2026).
+# В PUR-013 / CON-012 входят и протокол отказа ЗАКАЗЧИКА от заключения контракта (epProtocolEvasion: победитель не
+# соответствует требованиям, в т. ч. уже в РНП — образец 0332100016826000019), и отмена протоколов
+# (epProtocolEvDevCancel — по предписанию ФАС, образец 0373100005426000007): ни то ни другое основанием не является.
+EVASION_BASIS_TAGS = {"epProtocolDeviation", "pprf615ActDeviation", "pprf615ActEvasion", "cpNoticeDeviation",
+                      "cpNoticeEvasion"}
+EVASION_CANCEL_TAGS = {"epProtocolEvDevCancel"}
 # ход процедуры после отмены / неудачи / приостановки: заявки рассмотрены, итоги, проект контракта, контракт
 PROGRESS_CODES = {"PUR-010", "PUR-011", "PUR-015", "CON-001", "CON-011"}
 NO_APPLICATIONS_TAGS = {"epNoticeApplicationsAbsence"}
@@ -313,7 +320,8 @@ def rnp_basis(events: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
 
     Признак ставит сервис, в ЕИС его нет; решение о включении принимает ФАС, поэтому это «возможно включение»:
 
-    * уклонение победителя от заключения контракта (``EVASION_CODES``);
+    * признание участника уклонившимся от заключения контракта (``EVASION_BASIS_TAGS``), не отменённое позже;
+      протокол отказа заказчика от заключения контракта (``epProtocolEvasion``) основанием не считается;
     * односторонний отказ **заказчика** (ч. 16 ст. 95 44-ФЗ), не отменённый позже. Отказ поставщика (ч. 19 ст. 95)
       к РНП не ведёт и основанием не считается; сторона — ``event.refusal_side`` из XML
       (:func:`xml_events.refusal_side`); не определена (XML разобран до 07.12.2026 или в документе её нет) —
@@ -327,7 +335,10 @@ def rnp_basis(events: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """
     found: List[Tuple[str, str]] = []
     for i, e in enumerate(events):
-        if e["code"] in EVASION_CODES:
+        if e["tag"] in EVASION_BASIS_TAGS:
+            # отменённый позже протокол признания уклонившимся основанием не считается
+            if any(x["tag"] in EVASION_CANCEL_TAGS for x in events[i + 1:]):
+                continue
             found.append((e["at"], "evasion"))
         elif e["tag"] in REFUSAL_TAGS:
             # отменённое позже решение основанием не считается
