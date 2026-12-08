@@ -839,9 +839,42 @@ def _now_iso() -> str:
     return passport.now_iso()
 
 
+def _history_run_stalled(state: Dict[str, Any], now: Optional[Any] = None) -> bool:
+    """Полный проход истории «running», но его ход не обновлялся дольше ``RM_HISTORY_ALL_STALE_MIN`` минут —
+    цепочка шагов оборвалась (08.12.2026).
+
+    Следующий шаг ставится в конце текущего, поэтому шаг, убитый перезапуском воркера, останавливает весь проход, а
+    состояние остаётся ``running``. Порог больше предела времени шага, чтобы не запустить вторую цепочку рядом с
+    живой.
+
+    Args:
+        state: Ход прохода (``updated_at`` / ``started_at`` — локальное время ISO).
+        now: Текущий момент (для тестов).
+
+    Returns:
+        bool: Проход можно продолжать.
+    """
+    from datetime import datetime
+
+    from configs import settings
+
+    stamp = state.get("updated_at") or state.get("resumed_at") or state.get("started_at")
+    if not stamp:
+        return True
+    try:
+        last = datetime.fromisoformat(str(stamp))
+        now = now or datetime.fromisoformat(_now_iso())
+        if (last.tzinfo is None) != (now.tzinfo is None):      # разные формы — сравниваем без пояса
+            last, now = last.replace(tzinfo=None), now.replace(tzinfo=None)
+        return (now - last).total_seconds() > 60 * int(getattr(settings, "RM_HISTORY_ALL_STALE_MIN", 190))
+    except (TypeError, ValueError):
+        return False
+
+
 async def start_history_all(environment: str, until: Optional[str] = None, restart: bool = False) -> Dict[str, Any]:
     """Запуск полного прохода истории (эндпоинт): идущий проход не перезапускается без ``restart``; ``restart``
-    начинает заново с первой закупки (шаги прежнего прохода останавливаются сами).
+    начинает заново с первой закупки (шаги прежнего прохода останавливаются сами). Оборвавшийся проход
+    (:func:`_history_run_stalled`) без ``restart`` продолжается с последней сохранённой страницы (``resumed``).
 
     Returns:
         Dict[str, Any]: Ход прохода (``run_id``, ``status``, ``after_id``, ``totals``) и ``started`` — запущен ли сейчас.
@@ -854,7 +887,16 @@ async def start_history_all(environment: str, until: Optional[str] = None, resta
     async with AIRepo() as repo:
         state = ((await repo.get_rm_results(env, HISTORY_RUN_KIND, [0])).get(0) or {}).get("ai_analysis") or {}
         if state.get("status") == "running" and not restart:
-            return {**state, "started": False}
+            if not _history_run_stalled(state):
+                return {**state, "started": False}
+            # цепочка шагов оборвалась (08.12.2026: перезапуск воркера посреди шага) — продолжаем тот же проход
+            # с последней сохранённой страницы
+            state.update(resumed_at=_now_iso(), updated_at=_now_iso(),
+                         resumes=int(state.get("resumes") or 0) + 1)
+            await repo.save_rm_result(env, HISTORY_RUN_KIND, 0, state, False)
+            rm_history_all_task.apply_async(args=[environment, state["run_id"], int(state.get("after_id") or 0),
+                                                  state.get("until")], queue="risk_monitoring")
+            return {**state, "started": True, "resumed": True}
         state = {"run_id": uuid.uuid4().hex[:12], "status": "running", "after_id": 0, "until": until,
                  "started_at": _now_iso(), "totals": {}, "pipeline": {"status": "running"}}
         await repo.save_rm_result(env, HISTORY_RUN_KIND, 0, state, False)
@@ -867,8 +909,12 @@ async def history_all_state(environment: str) -> Dict[str, Any]:
     from configs.ai_repo import AIRepo
 
     async with AIRepo() as repo:
-        return ((await repo.get_rm_results(environment.lower(), HISTORY_RUN_KIND, [0])).get(0) or {}).get(
+        state = ((await repo.get_rm_results(environment.lower(), HISTORY_RUN_KIND, [0])).get(0) or {}).get(
             "ai_analysis") or {}
+    if state.get("status") == "running":
+        # оборвался — POST без restart продолжит с последней страницы (08.12.2026)
+        state["stalled"] = _history_run_stalled(state)
+    return state
 
 
 @celery_app.task(bind=True, name="rm_history_refresh_task", soft_time_limit=10500, time_limit=10800, max_retries=None)
