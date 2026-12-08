@@ -210,9 +210,7 @@ def external_fetch(http_manager: Any, env: str) -> Fetch:
 
     async def fetch(name: str, **lists: Sequence[Any]) -> List[Dict[str, Any]]:
         """Выполняет запрос и возвращает строки."""
-        sql, bindings = rm_sql.render(name, **lists)
-        df = await fetcher.fetch_async_expertise_data(sql, bindings=bindings)
-        return [] if df is None or df.empty else df.to_dict("records")
+        return await rm_sql.fetch_rows(fetcher, name, **lists)    # длинные списки — частями (08.12.2026)
 
     return fetch
 

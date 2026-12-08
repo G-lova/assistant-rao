@@ -187,9 +187,8 @@ class ContractAnalyzer:
 
     async def _query(self, name: str, head: List[Any] = (), **lists: List[Any]) -> List[Dict[str, Any]]:
         """Выполняет ``queries/rm/<name>`` и возвращает строки как словари."""
-        sql, bindings = rm_sql.render(name, head=head, **lists)
-        df = await self.data_fetcher.fetch_async_expertise_data(sql, bindings=bindings)
-        return [{k: _none(v) for k, v in r.items()} for r in df.to_dict("records")] if not df.empty else []
+        # длинные списки id — частями (08.12.2026: 422 «sql не длиннее 65 535 символов» на 33 080 файлах)
+        return await rm_sql.fetch_rows(self.data_fetcher, name, head=head, conv=_none, **lists)
 
     async def _safe_query(self, name: str, head: List[Any] = (), **lists: List[Any]) -> List[Dict[str, Any]]:
         """Запрос, сбой которого не останавливает анализ (таблицы может не быть в окружении)."""
