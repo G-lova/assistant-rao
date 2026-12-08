@@ -99,7 +99,7 @@ def half_life(code: str, table: Dict[str, Optional[int]]) -> Optional[int]:
 
 
 def apply_decay(risks: List[Dict[str, Any]], prev: Sequence[Dict[str, Any]], table: Dict[str, Optional[int]],
-                now: Optional[datetime] = None) -> int:
+                now: Optional[datetime] = None, origin: Optional[Dict[str, Any]] = None) -> int:
     """Дата первого выявления и коэффициент затухания рисков.
 
     ``first_detected_at`` переносится из прошлого анализа (риск того же кода), иначе — сейчас. Подтверждённый
@@ -110,11 +110,15 @@ def apply_decay(risks: List[Dict[str, Any]], prev: Sequence[Dict[str, Any]], tab
         prev: Риски прошлого анализа.
         table: ``RISK_HALF_LIFE_DAYS``.
         now: Момент расчёта.
+        origin: Дата появления риска по событиям ЕИС (``код → дата``, из последней точки ряда «история на даты»,
+            08.12.2026). Если раньше даты из прошлого анализа — затухание считается от неё: риск возник с событием,
+            а не тогда, когда сервис дошёл до закупки. Так текущая оценка совпадает с последней точкой истории.
 
     Returns:
         int: Сколько рисков ослаблено (коэффициент < 1).
     """
     t = _now(now)
+    origin = origin or {}
     old = {r["rule_id"]: r for r in prev or [] if r.get("rule_id")}
     lowered = 0
     for r in risks:
@@ -123,6 +127,9 @@ def apply_decay(risks: List[Dict[str, Any]], prev: Sequence[Dict[str, Any]], tab
         if p is not None and _w(r) - _w(p) >= 0.05:
             first = None          # риск усилился — новое событие, затухание с начала
         first = first or t
+        o = _parse(origin.get(r.get("rule_id"))) if origin.get(r.get("rule_id")) else None
+        if o is not None and o < first:
+            first = o             # риск был раньше, чем его нашёл сервис (анализ с опозданием, пересчёт)
         r["first_detected_at"] = first.isoformat(timespec="seconds")
         hl = half_life(r.get("rule_id") or "", table)
         factor = 1.0
@@ -239,7 +246,8 @@ def priority(score: Optional[float], delta: Optional[float], nmck: Optional[floa
 
 
 # ------------------------------------------------------------------ еженедельный пересчёт затухания (10.10)
-def recalc_decay(ai: Dict[str, Any], cfg: Any, now: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
+def recalc_decay(ai: Dict[str, Any], cfg: Any, now: Optional[datetime] = None,
+                 origin: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """Пересчёт затухания и балла сохранённого ``ai_analysis`` закупки без нового анализа документов.
 
     Ежедневный прогон пропускает закупки с неизменными входными данными, поэтому старые риски сами по себе
@@ -251,6 +259,7 @@ def recalc_decay(ai: Dict[str, Any], cfg: Any, now: Optional[datetime] = None) -
         ai: Сохранённый ``ai_analysis`` закупки.
         cfg: Настройки (``RISK_HALF_LIFE_DAYS``, ``RISK_DECAY_MIN_CHANGE``, ``PRIORITY_WEIGHTS`` и параметры балла).
         now: Момент расчёта.
+        origin: Дата появления рисков по ряду «история на даты» (:func:`apply_decay`, 08.12.2026).
 
     Returns:
         Optional[Dict[str, Any]]: Обновлённый ``ai_analysis`` (копия) — если балл изменился не меньше чем на
@@ -267,7 +276,7 @@ def recalc_decay(ai: Dict[str, Any], cfg: Any, now: Optional[datetime] = None) -
         return None
     new = copy.deepcopy(ai)
     # прошлое — сами же риски: даты первого выявления сохраняются, «усиления» нет
-    apply_decay(new["risks"], ai["risks"], cfg.RISK_HALF_LIFE_DAYS, now)
+    apply_decay(new["risks"], ai["risks"], cfg.RISK_HALF_LIFE_DAYS, now, origin)
     new["risks"].sort(key=lambda r: (r.get("level") or 0) * (r.get("confidence") or 0), reverse=True)
     if getattr(cfg, "COMPOSITE_RISKS_ENABLED", False):
         from risk_monitoring import composite_risks as cr

@@ -539,7 +539,7 @@ def rm_decay_task(self, environment: str = None, push: bool = None) -> Dict[str,
         from configs.http_client_manager import HTTPClientManager
         from risk_monitoring import risk_dynamics as rd
         from risk_monitoring.batch_push import push_and_save
-        from risk_monitoring.contract_analyzer import EXTERNAL_TABLE
+        from risk_monitoring.contract_analyzer import EXTERNAL_TABLE, history_origins
         from risk_monitoring.risk_monitoring_api import RiskMonitoringAPI
 
         env = environment.lower()
@@ -553,8 +553,11 @@ def rm_decay_task(self, environment: str = None, push: bool = None) -> Dict[str,
                     break
                 after = rows[-1]["external_id"]
                 out["checked"] += len(rows)
+                # затухание — от даты появления риска по событиям ЕИС (ряд «история на даты», 08.12.2026)
+                origins = await history_origins(repo, env, [int(r["external_id"]) for r in rows])
                 changed = [(r["external_id"], new) for r in rows
-                           if (new := rd.recalc_decay(r["ai_analysis"] or {}, settings)) is not None]
+                           if (new := rd.recalc_decay(r["ai_analysis"] or {}, settings,
+                                                      origin=origins.get(int(r["external_id"])))) is not None]
                 # PATCH — с ограничением одновременности (частоту держит лимитер API), сохранение — пачкой
                 await push_and_save(repo, api.patch_ai_analysis, env, "contract", EXTERNAL_TABLE, changed, push, out)
         return out
