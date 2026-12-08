@@ -287,7 +287,10 @@ def recalc_decay(ai: Dict[str, Any], cfg: Any, now: Optional[datetime] = None,
     scored = list(new["risks"]) + list(new.get("composite_risks") or [])
     new["profile"] = cp.profile(scored, prof.get("previous_score"), new.get("confirmed_codes") or (),
                                 cfg.CONFIRMED_WEIGHT, tuple(cfg.SCORE_ZONES), cfg.SCORE_DECAY, cfg.AI_UNCONFIRMED_WEIGHT)
-    if abs(float(new["profile"].get("score") or 0) - float(prof.get("score") or 0)) < cfg.RISK_DECAY_MIN_CHANGE:
+    # смена зоны записывается и при малом сдвиге балла (08.12.2026): иначе у порога зона текущей оценки расходится с
+    # историей и плиткой «Перешли в красную зону»
+    if abs(float(new["profile"].get("score") or 0) - float(prof.get("score") or 0)) < cfg.RISK_DECAY_MIN_CHANGE \
+            and new["profile"].get("zone") == prof.get("zone"):
         return None
     new["total_risk"] = passport.total_risk(scored)
     conf = (new.get("confidence") or {}).get("score")
