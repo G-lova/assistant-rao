@@ -545,13 +545,20 @@ class ContractAnalyzer:
         cid = int(item["card"]["id"])
         progress.subject(f"История закупки {cid}")
         eis_dates = as_of.xml_dates(item["xmls"], until)
+        last = until or _date.today()
+        first_reason = "eis"
         if not eis_dates:
-            return {"card_id": cid, "status": "no_events", "dates": 0, "written": 0}
+            # закупка без событий ЕИС, только с файлами (08.12.2026): ряд с даты публикации карточки — все файлы на
+            # эту дату уже есть (недатированные), дальше — решения аналитиков и затухание. Без ряда плитка дашборда
+            # брала точки журнала, а сводка сервиса — нет, и «перешли в красную зону» расходились
+            card_day = as_of._day(item["card"].get("date_public"))
+            if card_day is None or card_day > last:
+                return {"card_id": cid, "status": "no_events", "dates": 0, "written": 0}
+            eis_dates, first_reason = [card_day], "card"
         # кроме дат событий ЕИС — дни решений аналитиков и пересчётов затухания (06.12.2026): балл меняется и без
         # новых документов, а точка ряда должна стоять на дату пересчёта, как у живого результата
         events = (getattr(self, "decision_events", None) or {}).get(cid) or {}
-        last = until or _date.today()
-        reasons: Dict[Any, str] = {d: "eis" for d in eis_dates}
+        reasons: Dict[Any, str] = {d: first_reason for d in eis_dates}
         for d in history_decay_dates(eis_dates[0], last):
             reasons.setdefault(d, "decay")
         for day in risk_decisions.decision_days(events):
@@ -572,7 +579,7 @@ class ContractAnalyzer:
         for d in dates:
             # статусы строк рисков файлов на дату: «Отклонён» / «Не относится» снимают риск документа при сборке
             st_on = risk_decisions.file_statuses_on(statuses, events, d.isoformat())
-            if reasons[d] == "eis" or base is None or st_on != base_statuses:
+            if reasons[d] in ("eis", "card") or base is None or st_on != base_statuses:
                 base_statuses = st_on
                 inp = as_of.inputs_on(item, d, getattr(self, "checks", None) or [])
                 ds = inp["card"]["dataset"]
