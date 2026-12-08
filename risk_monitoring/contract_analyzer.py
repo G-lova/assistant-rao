@@ -493,6 +493,10 @@ class ContractAnalyzer:
         by = self._group(data)
         self.previous = await self._internal("contract", ids)   # текущий результат — для перепроверки правил
         await self._load_checks()
+        # сравнение с похожими закупками (FIN-001) — как в текущей оценке (07.12.2026): без него последняя точка
+        # истории расходилась с текущим баллом
+        await self._load_peers()
+        self.history_supplier_counts = data.get("supplier_counts") or {}
         statuses: Dict[Tuple[int, str], int] = {}
         for s in data["statuses"]:
             try:
@@ -560,6 +564,7 @@ class ContractAnalyzer:
             texts = await self._texts(item["files"])
         current = ((getattr(self, "previous", {}) or {}).get(cid) or {}).get("ai_analysis") or {}
         stored_checks = current.get("rule_checks") or {}
+        counts = (getattr(self, "history_supplier_counts", None) or {}).get(cid)
         prev: Dict[str, Any] = {}
         series: List[Dict[str, Any]] = []
         base: Optional[Tuple[Dict[str, Any], Dict[str, Any]]] = None
@@ -578,9 +583,14 @@ class ContractAnalyzer:
                                                    values=inp["values"], black=black_by_inn.get(inn, []) if inn else [],
                                                    statuses=st_on,
                                                    previous_score=(prev.get("profile") or {}).get("score"),
-                                                   supplier_counts=None, rnp=rnp_by_inn.get(inn, []) if inn else [],
+                                                   # BEH-006 «любимый поставщик» — по текущим контрактам
+                                                   # заказчика, как в текущей оценке (07.12.2026)
+                                                   supplier_counts=counts,
+                                                   rnp=rnp_by_inn.get(inn, []) if inn else [],
                                                    checks=inp["checks"], on=d)
                 built.pop("input_hash", None)
+                # FIN-001 по текущему набору похожих закупок; без протокола (нет снижения цены) риск не возникает
+                self._benchmark(built)
                 # перепроверка правил: по полям паспорта — кодом, найденное моделью — из текущего результата
                 checks = {**stored_checks, **rx.data_checks(inp["values"], built.get("passport"))}
                 if checks and settings.RULE_EXCLUSION_CHECK_ENABLED:
@@ -603,7 +613,8 @@ class ContractAnalyzer:
                             # решения по датам журнала смен (06.12.2026); без записей — текущие
                             approximations=[("analyst_decisions_by_date" if events else a)
                                             if a == "analyst_decisions_current" else a
-                                            for a in inp["approximations"]],
+                                            for a in inp["approximations"]]
+                                           + (["supplier_counts_current"] if counts else []),
                             removed_sections=inp["removed"], files=len(inp["files"]), xml=len(inp["xmls"]))
                 series.append(snap)
             prev = built

@@ -996,7 +996,7 @@ async def organisation_profile(organisation_id: int, since: Optional[str] = None
     from datetime import date
 
     from configs.http_client_manager import HTTPClientManager
-    from risk_monitoring.org_analyzer import ROLES, OrgAnalyzer
+    from risk_monitoring.org_analyzer import ROLES, OrgAnalyzer, earliest_since
 
     _check_dates(since, until)
     if months is not None and not 1 <= months <= 60:
@@ -1006,8 +1006,10 @@ async def organisation_profile(organisation_id: int, since: Optional[str] = None
     until = until or date.today().isoformat()
     if since and since > until:
         raise HTTPException(status_code=400, detail="Нужно since ≤ until")
-    if since and (date.fromisoformat(until) - date.fromisoformat(since)).days > round(30.44 * 60):
-        raise HTTPException(status_code=400, detail="Период не длиннее 60 месяцев")
+    # 60 календарных месяцев вместе с днём конца — как проверяет карточка на дашбордах (07.12.2026)
+    earliest = earliest_since(until)
+    if since and since < earliest:
+        raise HTTPException(status_code=400, detail=f"Период не длиннее 60 месяцев: начало не раньше {earliest}")
     async with HTTPClientManager(timeout=120.0) as mgr:
         oa = OrgAnalyzer(mgr, x_api_database, None, push_results=False, use_llm=False,
                          roles=(role,) if role else ROLES, period_months=months)
