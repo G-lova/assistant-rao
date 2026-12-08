@@ -93,6 +93,12 @@ def _risk_weights(ai: Dict[str, Any]) -> Dict[str, float]:
     return dict(sorted(out.items()))
 
 
+def _risk_first(ai: Dict[str, Any]) -> Dict[str, str]:
+    """Дата первого выявления рисков закупки (``first_detected_at``), без составных."""
+    return {r["rule_id"]: r["first_detected_at"] for r in ai.get("risks") or []
+            if isinstance(r, dict) and r.get("rule_id") and r.get("first_detected_at")}
+
+
 def _risk_details(ai: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Риски закупки (без составных): код, уровень, уверенность, источники — как ``ai_analysis.risks[*]``."""
     out = []
@@ -137,6 +143,9 @@ def contract_snapshot(ai: Dict[str, Any], today: Optional[date] = None) -> Optio
         "risk_codes": _risk_codes(ai),
         # сила каждого риска в балле: уровень × уверенность × затухание — для сверки ряда с текущим результатом
         "risk_weights": _risk_weights(ai),
+        # дата первого выявления каждого риска (08.12.2026): в ряду «история на даты» — по дате события ЕИС; от неё
+        # текущая оценка считает затухание (risk_dynamics.apply_decay, origin)
+        "risk_first": _risk_first(ai),
         # риски в объёме строки customer_contracts.sql — для аналитики организации на дату (org_history)
         "risks": _risk_details(ai),
         "last_event_date": last_event,

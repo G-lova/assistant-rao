@@ -19,6 +19,7 @@
 * ``POST /risk-monitoring/contracts/history`` — история оценки закупок на даты их событий (только код, ряд срезов);
   ``POST /risk-monitoring/contracts/history/all`` — то же по всем проанализированным закупкам (фоном, страницами),
   ``GET /risk-monitoring/contracts/history/all`` — ход прохода;
+* ``POST /risk-monitoring/decay/recalc`` — пересчёт затухания всех закупок вне расписания;
 * ``POST /risk-monitoring/rules/recalc`` — разовая пересборка закупок, чьи правила портала расходятся с результатом;
 * ``POST /risk-monitoring/organisations/history`` — аналитика организаций на каждый день (ряд срезов);
 * ``GET /risk-monitoring/summary/range?since=&until=`` — сводка за произвольный период по срезам оценки;
@@ -901,6 +902,26 @@ async def rules_recalc(req: RulesRecalcRequest, x_api_database: str = Header(def
 
     task = rm_rules_recalc_task.apply_async(args=[x_api_database], kwargs={"portion": req.portion, "manual": True},
                                             queue="risk_monitoring")
+    return {"task_id": task.id, "status": "queued"}
+
+
+@router.post("/decay/recalc", status_code=status.HTTP_202_ACCEPTED)
+async def decay_recalc(x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Ставит в очередь пересчёт затухания рисков всех закупок вне расписания (08.12.2026) — то же, что
+    еженедельная задача ``rm_decay_task``: балл, зона и приоритет без нового анализа документов; изменившиеся
+    закупки записываются во внешнюю БД. Затухание считается от даты появления риска по ряду «история на даты»,
+    поэтому после пересчёта истории текущая оценка совпадает с последней точкой ряда.
+
+    Args:
+        x_api_database: Окружение внешней системы.
+
+    Returns:
+        dict: ``task_id``. Итог (``checked``, ``updated``, ``pushed``, ``errors``) — в журнале воркера строкой
+        «Пересчёт затухания рисков: …»: результат задачи не хранится (``NO_RESULT_TASKS``).
+    """
+    from risk_monitoring.tasks import rm_decay_task
+
+    task = rm_decay_task.apply_async(args=[x_api_database], queue="risk_monitoring")
     return {"task_id": task.id, "status": "queued"}
 
 

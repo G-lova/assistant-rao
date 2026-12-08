@@ -89,6 +89,34 @@ def rescore(built: Dict[str, Any], cfg: Any = settings) -> None:
     built["total_risk"] = passport.total_risk(scored)
 
 
+async def history_origins(repo: Any, env: str, ids: List[int]) -> Dict[int, Dict[str, str]]:
+    """Дата появления рисков закупок по ряду «история на даты» (08.12.2026).
+
+    Последняя точка истории закупки хранит ``risk_first`` — дату первого выявления каждого риска, посчитанную по
+    событиям ЕИС. Текущая оценка и еженедельный пересчёт затухания считают затухание от неё, а не от момента, когда
+    сервис впервые нашёл риск: иначе у закупок, проанализированных с опозданием (или пересчитанных массово), текущий
+    балл выше последней точки истории (stage, 08.12: 312 закупок из 1 510).
+
+    Args:
+        repo: ``AIRepo`` (``snapshots_at``); нет — пусто.
+        env: Окружение.
+        ids: id закупок.
+
+    Returns:
+        Dict[int, Dict[str, str]]: ``id → {код: дата}``; закупки без истории — нет в ответе.
+    """
+    from datetime import date as _date
+
+    if repo is None or not hasattr(repo, "snapshots_at") or not ids:
+        return {}
+    try:
+        snaps = await repo.snapshots_at(env, "contract", _date.today().isoformat(), ids, source="history")
+    except Exception as e:  # noqa: BLE001 — без истории затухание считается как раньше
+        logger.warning(f"Даты появления рисков по истории не прочитаны: {type(e).__name__}: {e}")
+        return {}
+    return {int(k): v.get("risk_first") for k, v in (snaps or {}).items() if (v or {}).get("risk_first")}
+
+
 def history_decay_dates(first: Any, last: Any) -> List[Any]:
     """Дни пересчёта затухания в ряду истории — как у живого пересчёта (``rm_decay_task``, по понедельникам).
 
@@ -353,6 +381,7 @@ class ContractAnalyzer:
         by = self._group(data)
         # прошлые результаты закупок — для событий риска и даты первого выявления (затухание)
         self.previous = await self._internal("contract", ids)
+        self.history_origins = await history_origins(self.repo, self.env, ids)
         await self._load_peers()
         await self._load_checks()
         statuses: Dict[Tuple[int, str], int] = {}
@@ -421,7 +450,8 @@ class ContractAnalyzer:
         prev_ai = ((getattr(self, "previous", {}) or {}).get(cid) or {}).get("ai_analysis") or {}
         self._benchmark(built)
         checks = await self._rule_checks(built, item, texts)
-        self._dynamics(built, item, prev_ai)
+        # затухание — от даты появления риска по событиям ЕИС, как в истории (08.12.2026)
+        self._dynamics(built, item, prev_ai, origin=(getattr(self, "history_origins", None) or {}).get(cid))
         async with progress.step("резюме закупки" + (" (модель)" if self.llm else " (шаблон)")):
             resume, used_llm = await self._resume(built)
             resume = text_format.normalize(resume)
@@ -735,7 +765,7 @@ class ContractAnalyzer:
 
     def _dynamics(self, built: Dict[str, Any], item: Dict[str, Any], prev_ai: Dict[str, Any],
                   now: Optional[Any] = None, decided: Optional[Dict[str, Any]] = None,
-                  use_decided: bool = False) -> None:
+                  use_decided: bool = False, origin: Optional[Dict[str, Any]] = None) -> None:
         """Динамика риска (концепция 10.10, 10.14, 10.15, 11.7): затухание, пересчёт балла, события риска,
         индекс доверия и приоритет проверки — в ``built``.
 
@@ -746,6 +776,8 @@ class ContractAnalyzer:
             now: Момент расчёта затухания (анализ на дату — конец дня даты; ``None`` — сейчас).
             decided: Решения аналитиков на дату (история оценки, :func:`risk_decisions.entry_on`).
             use_decided: Брать ``decided`` вместо текущих решений закупки.
+            origin: Дата появления рисков по ряду «история на даты» (:func:`history_origins`); только для текущей
+                оценки — сама история считает затухание от своих дат.
         """
         from risk_monitoring import risk_decisions
         from risk_monitoring import risk_dynamics as rd
@@ -759,7 +791,7 @@ class ContractAnalyzer:
         for r in built["risks"]:
             if r.get("rule_id") in confirmed:
                 r["analyst_confirmed"] = True
-        rd.apply_decay(built["risks"], prev, settings.RISK_HALF_LIFE_DAYS, now)
+        rd.apply_decay(built["risks"], prev, settings.RISK_HALF_LIFE_DAYS, now, origin)
         if settings.COMPOSITE_RISKS_ENABLED:
             from risk_monitoring import composite_risks as cr
 

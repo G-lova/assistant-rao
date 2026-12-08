@@ -180,6 +180,15 @@ class PushTest(unittest.TestCase):
         res = asyncio.run(history_push.push(Api(), "stage", "contract", 26, [{"as_of": "2026-11-20"}]))
         self.assertIn("HTTP 404", res["error"])
 
+    def test_push_without_counters_is_error(self):
+        """200 без deleted/inserted — ошибка с текстом ответа, а не «0/0» (08.12.2026)."""
+        class Api:
+            async def put_history(s, *a):
+                return {"message": "Nothing to update"}
+
+        res = asyncio.run(history_push.push(Api(), "stage", "contract", 26, [{"as_of": "2026-11-20"}]))
+        self.assertIn("Nothing to update", res["error"])
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -201,3 +210,24 @@ class HistoryAfterDecisionsTest(unittest.TestCase):
                                            countdown=settings.RM_HISTORY_AFTER_DECISIONS_SEC)
             with mock.patch.object(settings, "RM_HISTORY_AFTER_DECISIONS_SEC", None):
                 self.assertIsNone(t._schedule_history_after_decisions("stage", [7]))
+
+
+class HistoryAfterAnalysisTest(unittest.TestCase):
+    """История закупок, пересобранных ручным анализом, — задачей с задержкой (08.12.2026)."""
+
+    def test_scheduled(self):
+        from unittest import mock
+
+        from configs import settings
+        from tests.stubs import stubbed_import
+
+        with stubbed_import("risk_monitoring.tasks") as t:
+            with mock.patch.object(t.rm_contracts_history_task, "apply_async") as aa:
+                self.assertEqual(t._schedule_history_after_analysis("stage", [1338, 1336]), 2)
+                aa.assert_called_once_with(args=["stage"], kwargs={"card_ids": [1336, 1338]},
+                                           queue="risk_monitoring", countdown=settings.RM_HISTORY_AFTER_ANALYSIS_SEC)
+            with mock.patch.object(t.rm_contracts_history_task, "apply_async") as aa:
+                self.assertIsNone(t._schedule_history_after_analysis("stage", []))
+                aa.assert_not_called()
+            with mock.patch.object(settings, "RM_HISTORY_AFTER_ANALYSIS_SEC", None):
+                self.assertIsNone(t._schedule_history_after_analysis("stage", [7]))

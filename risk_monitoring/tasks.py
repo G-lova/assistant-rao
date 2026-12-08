@@ -241,6 +241,11 @@ def _analyze_contracts(card_ids: List[int], environment: str, force: bool, push:
     results = asyncio.run(_pulsed(run(), task_name, task_id))
     summary = _summary(results)
     summary["llm"] = _llm_summary(before, stats)
+    if push:
+        # история оценки пересобранных закупок (08.12.2026): иначе её последняя точка — до пересборки, а текущая
+        # оценка — после (stage: свежие находки документов DOC-002/005/007 только в текущей)
+        summary["history_scheduled"] = _schedule_history_after_analysis(
+            environment, [r["card_id"] for r in results if r.get("status") == "done" and r.get("card_id")])
     logger.info(f"Риск-мониторинг, закупки: {summary}; документы: {documents}")
     return {"summary": summary, "documents": documents, "results": _strip(results, include_analysis)}
 
@@ -539,7 +544,7 @@ def rm_decay_task(self, environment: str = None, push: bool = None) -> Dict[str,
         from configs.http_client_manager import HTTPClientManager
         from risk_monitoring import risk_dynamics as rd
         from risk_monitoring.batch_push import push_and_save
-        from risk_monitoring.contract_analyzer import EXTERNAL_TABLE
+        from risk_monitoring.contract_analyzer import EXTERNAL_TABLE, history_origins
         from risk_monitoring.risk_monitoring_api import RiskMonitoringAPI
 
         env = environment.lower()
@@ -553,8 +558,11 @@ def rm_decay_task(self, environment: str = None, push: bool = None) -> Dict[str,
                     break
                 after = rows[-1]["external_id"]
                 out["checked"] += len(rows)
+                # затухание — от даты появления риска по событиям ЕИС (ряд «история на даты», 08.12.2026)
+                origins = await history_origins(repo, env, [int(r["external_id"]) for r in rows])
                 changed = [(r["external_id"], new) for r in rows
-                           if (new := rd.recalc_decay(r["ai_analysis"] or {}, settings)) is not None]
+                           if (new := rd.recalc_decay(r["ai_analysis"] or {}, settings,
+                                                      origin=origins.get(int(r["external_id"])))) is not None]
                 # PATCH — с ограничением одновременности (частоту держит лимитер API), сохранение — пачкой
                 await push_and_save(repo, api.patch_ai_analysis, env, "contract", EXTERNAL_TABLE, changed, push, out)
         return out
@@ -746,11 +754,19 @@ async def _history_ids(mgr: Any, repo: Any, environment: str, ids: List[int], un
 
 
 def _history_summary(results: List[Dict[str, Any]]) -> Dict[str, int]:
-    """Итог расчёта истории: закупок, со срезами, без событий, ошибок, срезов записано."""
+    """Итог расчёта истории: закупок, со срезами, без событий, ошибок, срезов записано; отправка в журнал внешней
+    системы (08.12.2026): ``pushed`` — ряд отправлен, ``push_errors`` — отправка не удалась (ряд у нас записан),
+    ``push_off`` — отправка выключена в окружении. Раньше сбой отправки виден был только в логе воркера."""
+    pushed = [r.get("pushed") for r in results if r.get("status") == "done"]
     return {"contracts": len(results), "done": sum(1 for r in results if r.get("status") == "done"),
             "no_events": sum(1 for r in results if r.get("status") == "no_events"),
             "errors": sum(1 for r in results if r.get("status") in ("error", "not_found")),
-            "snapshots_written": sum(int(r.get("written") or 0) for r in results)}
+            "snapshots_written": sum(int(r.get("written") or 0) for r in results),
+            "pushed": sum(1 for p in pushed if isinstance(p, dict) and not p.get("error")),
+            "push_errors": sum(1 for p in pushed if isinstance(p, dict) and p.get("error")),
+            "push_off": sum(1 for p in pushed if p is None),
+            "push_error_sample": next((f"{r['card_id']}: {r['pushed']['error']}" for r in results
+                                       if isinstance(r.get("pushed"), dict) and r["pushed"].get("error")), None)}
 
 
 # ---------------------------------------------------------------- история всех закупок и ежедневное обновление
@@ -826,7 +842,10 @@ async def _history_all_step(environment: str, run_id: str, after_id: int, until:
             summary = {"contracts": len(ids), "errors": len(ids)}
         totals = state.setdefault("totals", {})
         for k, v in summary.items():
-            totals[k] = int(totals.get(k) or 0) + int(v or 0)
+            if isinstance(v, (int, float)):
+                totals[k] = int(totals.get(k) or 0) + int(v or 0)
+        if summary.get("push_error_sample"):
+            state["last_push_error"] = summary["push_error_sample"]   # причина — сразу в GET хода прохода
         state.update(after_id=ids[-1], updated_at=_now_iso())
         await repo.save_rm_result(env, HISTORY_RUN_KIND, 0, state, False)
         return {"status": "running", "after_id": ids[-1], "page": summary}
@@ -1210,6 +1229,38 @@ def rm_decisions_task(self, environment: str = None, push: bool = None, minutes:
     return out
 
 
+def _schedule_history_after_analysis(environment: str, card_ids: List[int]) -> Optional[int]:
+    """История оценки закупок, пересобранных ручным анализом (``POST /contracts/analysis``, дозагрузка организации), —
+    отдельной задачей (08.12.2026), как после ежедневного прогона и решений аналитиков.
+
+    Args:
+        environment: Окружение.
+        card_ids: Пересобранные закупки (``status = done``).
+
+    Returns:
+        Optional[int]: Сколько закупок поставлено; ``None`` — выключено (``RM_HISTORY_AFTER_ANALYSIS_SEC = None``),
+        нечего ставить или постановка не удалась.
+    """
+    from configs import settings
+
+    return _schedule_history(environment, card_ids, getattr(settings, "RM_HISTORY_AFTER_ANALYSIS_SEC", None),
+                             "после ручного анализа")
+
+
+def _schedule_history(environment: str, card_ids: List[int], delay: Optional[int], what: str) -> Optional[int]:
+    """Ставит ``rm_contracts_history_task`` по закупкам с задержкой ``delay`` секунд (``None`` — не ставить)."""
+    if delay is None or not card_ids:
+        return None
+    ids = sorted(set(int(i) for i in card_ids))
+    try:
+        rm_contracts_history_task.apply_async(args=[environment], kwargs={"card_ids": ids},
+                                              queue="risk_monitoring", countdown=int(delay))
+    except Exception as e:  # noqa: BLE001 — ряд догонит rm_history_refresh_task
+        logger.warning(f"История {what} не поставлена: {type(e).__name__}: {e}")
+        return None
+    return len(ids)
+
+
 def _schedule_history_after_decisions(environment: str, card_ids: List[int]) -> Optional[int]:
     """История оценки закупок, пересчитанных после решений аналитиков, — отдельной задачей (07.12.2026).
 
@@ -1227,17 +1278,8 @@ def _schedule_history_after_decisions(environment: str, card_ids: List[int]) -> 
     """
     from configs import settings
 
-    delay = getattr(settings, "RM_HISTORY_AFTER_DECISIONS_SEC", None)
-    if delay is None or not card_ids:
-        return None
-    ids = sorted(set(int(i) for i in card_ids))
-    try:
-        rm_contracts_history_task.apply_async(args=[environment], kwargs={"card_ids": ids},
-                                              queue="risk_monitoring", countdown=int(delay))
-    except Exception as e:  # noqa: BLE001 — ряд догонит rm_history_refresh_task
-        logger.warning(f"История после решений аналитиков не поставлена: {type(e).__name__}: {e}")
-        return None
-    return len(ids)
+    return _schedule_history(environment, card_ids, getattr(settings, "RM_HISTORY_AFTER_DECISIONS_SEC", None),
+                             "после решений аналитиков")
 
 
 @celery_app.task(bind=True, name="rm_period_task", soft_time_limit=900, time_limit=960)
