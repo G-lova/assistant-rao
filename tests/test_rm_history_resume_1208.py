@@ -66,6 +66,16 @@ class StalledTest(unittest.TestCase):
         self.assertFalse(out["started"])
         self.assertEqual(queued, [])
 
+    def test_summary_push(self):
+        """Итог считает отправку ряда в журнал: отправлен, сбой (с примером причины), выключена."""
+        out = t._history_summary([
+            {"card_id": 1, "status": "done", "written": 3, "pushed": {"deleted": 1, "inserted": 3, "batches": 1}},
+            {"card_id": 2, "status": "done", "written": 2, "pushed": {"error": "HTTPStatusError: 429"}},
+            {"card_id": 3, "status": "done", "written": 1, "pushed": None},
+            {"card_id": 4, "status": "no_events"}])
+        self.assertEqual((out["pushed"], out["push_errors"], out["push_off"]), (1, 1, 1))
+        self.assertEqual(out["push_error_sample"], "2: HTTPStatusError: 429")
+
 
 if __name__ == "__main__":
     unittest.main()

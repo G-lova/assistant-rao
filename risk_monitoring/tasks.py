@@ -746,11 +746,19 @@ async def _history_ids(mgr: Any, repo: Any, environment: str, ids: List[int], un
 
 
 def _history_summary(results: List[Dict[str, Any]]) -> Dict[str, int]:
-    """Итог расчёта истории: закупок, со срезами, без событий, ошибок, срезов записано."""
+    """Итог расчёта истории: закупок, со срезами, без событий, ошибок, срезов записано; отправка в журнал внешней
+    системы (08.12.2026): ``pushed`` — ряд отправлен, ``push_errors`` — отправка не удалась (ряд у нас записан),
+    ``push_off`` — отправка выключена в окружении. Раньше сбой отправки виден был только в логе воркера."""
+    pushed = [r.get("pushed") for r in results if r.get("status") == "done"]
     return {"contracts": len(results), "done": sum(1 for r in results if r.get("status") == "done"),
             "no_events": sum(1 for r in results if r.get("status") == "no_events"),
             "errors": sum(1 for r in results if r.get("status") in ("error", "not_found")),
-            "snapshots_written": sum(int(r.get("written") or 0) for r in results)}
+            "snapshots_written": sum(int(r.get("written") or 0) for r in results),
+            "pushed": sum(1 for p in pushed if isinstance(p, dict) and not p.get("error")),
+            "push_errors": sum(1 for p in pushed if isinstance(p, dict) and p.get("error")),
+            "push_off": sum(1 for p in pushed if p is None),
+            "push_error_sample": next((f"{r['card_id']}: {r['pushed']['error']}" for r in results
+                                       if isinstance(r.get("pushed"), dict) and r["pushed"].get("error")), None)}
 
 
 # ---------------------------------------------------------------- история всех закупок и ежедневное обновление
@@ -826,7 +834,10 @@ async def _history_all_step(environment: str, run_id: str, after_id: int, until:
             summary = {"contracts": len(ids), "errors": len(ids)}
         totals = state.setdefault("totals", {})
         for k, v in summary.items():
-            totals[k] = int(totals.get(k) or 0) + int(v or 0)
+            if isinstance(v, (int, float)):
+                totals[k] = int(totals.get(k) or 0) + int(v or 0)
+        if summary.get("push_error_sample"):
+            state["last_push_error"] = summary["push_error_sample"]   # причина — сразу в GET хода прохода
         state.update(after_id=ids[-1], updated_at=_now_iso())
         await repo.save_rm_result(env, HISTORY_RUN_KIND, 0, state, False)
         return {"status": "running", "after_id": ids[-1], "page": summary}
