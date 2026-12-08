@@ -241,6 +241,11 @@ def _analyze_contracts(card_ids: List[int], environment: str, force: bool, push:
     results = asyncio.run(_pulsed(run(), task_name, task_id))
     summary = _summary(results)
     summary["llm"] = _llm_summary(before, stats)
+    if push:
+        # история оценки пересобранных закупок (08.12.2026): иначе её последняя точка — до пересборки, а текущая
+        # оценка — после (stage: свежие находки документов DOC-002/005/007 только в текущей)
+        summary["history_scheduled"] = _schedule_history_after_analysis(
+            environment, [r["card_id"] for r in results if r.get("status") == "done" and r.get("card_id")])
     logger.info(f"Риск-мониторинг, закупки: {summary}; документы: {documents}")
     return {"summary": summary, "documents": documents, "results": _strip(results, include_analysis)}
 
@@ -1224,6 +1229,38 @@ def rm_decisions_task(self, environment: str = None, push: bool = None, minutes:
     return out
 
 
+def _schedule_history_after_analysis(environment: str, card_ids: List[int]) -> Optional[int]:
+    """История оценки закупок, пересобранных ручным анализом (``POST /contracts/analysis``, дозагрузка организации), —
+    отдельной задачей (08.12.2026), как после ежедневного прогона и решений аналитиков.
+
+    Args:
+        environment: Окружение.
+        card_ids: Пересобранные закупки (``status = done``).
+
+    Returns:
+        Optional[int]: Сколько закупок поставлено; ``None`` — выключено (``RM_HISTORY_AFTER_ANALYSIS_SEC = None``),
+        нечего ставить или постановка не удалась.
+    """
+    from configs import settings
+
+    return _schedule_history(environment, card_ids, getattr(settings, "RM_HISTORY_AFTER_ANALYSIS_SEC", None),
+                             "после ручного анализа")
+
+
+def _schedule_history(environment: str, card_ids: List[int], delay: Optional[int], what: str) -> Optional[int]:
+    """Ставит ``rm_contracts_history_task`` по закупкам с задержкой ``delay`` секунд (``None`` — не ставить)."""
+    if delay is None or not card_ids:
+        return None
+    ids = sorted(set(int(i) for i in card_ids))
+    try:
+        rm_contracts_history_task.apply_async(args=[environment], kwargs={"card_ids": ids},
+                                              queue="risk_monitoring", countdown=int(delay))
+    except Exception as e:  # noqa: BLE001 — ряд догонит rm_history_refresh_task
+        logger.warning(f"История {what} не поставлена: {type(e).__name__}: {e}")
+        return None
+    return len(ids)
+
+
 def _schedule_history_after_decisions(environment: str, card_ids: List[int]) -> Optional[int]:
     """История оценки закупок, пересчитанных после решений аналитиков, — отдельной задачей (07.12.2026).
 
@@ -1241,17 +1278,8 @@ def _schedule_history_after_decisions(environment: str, card_ids: List[int]) -> 
     """
     from configs import settings
 
-    delay = getattr(settings, "RM_HISTORY_AFTER_DECISIONS_SEC", None)
-    if delay is None or not card_ids:
-        return None
-    ids = sorted(set(int(i) for i in card_ids))
-    try:
-        rm_contracts_history_task.apply_async(args=[environment], kwargs={"card_ids": ids},
-                                              queue="risk_monitoring", countdown=int(delay))
-    except Exception as e:  # noqa: BLE001 — ряд догонит rm_history_refresh_task
-        logger.warning(f"История после решений аналитиков не поставлена: {type(e).__name__}: {e}")
-        return None
-    return len(ids)
+    return _schedule_history(environment, card_ids, getattr(settings, "RM_HISTORY_AFTER_DECISIONS_SEC", None),
+                             "после решений аналитиков")
 
 
 @celery_app.task(bind=True, name="rm_period_task", soft_time_limit=900, time_limit=960)
