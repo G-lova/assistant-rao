@@ -35,6 +35,39 @@ class HistoryAsCurrentTest(unittest.TestCase):
         self.assertNotIn("benchmark_skipped", approx)
 
 
+class NoEventsHistoryTest(unittest.TestCase):
+    """Закупка без событий ЕИС, только с файлами (08.12.2026): ряд с даты публикации карточки."""
+
+    def _run(self, date_public):
+        an = as_of_tests.HistoryTest().analyzer()
+        query = an._query
+
+        async def no_xml(name, head=(), **lists):
+            if name == "contract_xml.sql":
+                return []
+            rows = await query(name, head, **lists)
+            if name == "contract_cards.sql":
+                for r in rows:
+                    r["date_public"] = date_public
+            return rows
+
+        an._query = no_xml
+        return asyncio.run(an.history([26], until="2024-12-02", include_series=True))[0]
+
+    def test_from_card_date(self):
+        """Первая точка — дата публикации (reason card), дальше — понедельники затухания."""
+        res = self._run("2024-11-05")
+        self.assertEqual(res["status"], "done")
+        series = res["series"]
+        self.assertEqual((series[0]["as_of"], series[0]["reason"]), ("2024-11-05", "card"))
+        self.assertTrue(all(s["reason"] in ("card", "decay", "decision") for s in series))
+
+    def test_no_date(self):
+        """Без даты публикации или с датой позже конца ряда — по-прежнему no_events."""
+        self.assertEqual(self._run(None)["status"], "no_events")
+        self.assertEqual(self._run("2025-01-10")["status"], "no_events")
+
+
 class EarliestSinceTest(unittest.TestCase):
     """Самое раннее начало периода профиля: 60 месяцев вместе с днём конца."""
 
