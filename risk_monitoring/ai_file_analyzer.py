@@ -396,15 +396,14 @@ class AIFileAnalyzer:
         Returns:
             List[Dict[str, Any]]: Строки ``files_meta.sql``.
         """
-        sql, bindings = rm_sql.render("files_meta.sql", head=[self.storage_path], ids=file_ids)
-        df = await self.data_fetcher.fetch_async_expertise_data(sql, bindings=bindings)
-        return [{k: _none(v) for k, v in r.items()} for r in df.to_dict("records")] if not df.empty else []
+        # частями: 33 080 id одним запросом — 422 (08.12.2026)
+        return await rm_sql.fetch_rows(self.data_fetcher, "files_meta.sql", head=[self.storage_path], conv=_none,
+                                       ids=file_ids)
 
     async def _query(self, name: str, head: List[Any] = (), **lists: List[Any]) -> List[Dict[str, Any]]:
         """Выполняет запрос ``queries/rm/<name>`` и возвращает строки как словари."""
-        sql, bindings = rm_sql.render(name, head=head, **lists)
-        df = await self.data_fetcher.fetch_async_expertise_data(sql, bindings=bindings)
-        return [{k: _none(v) for k, v in r.items()} for r in df.to_dict("records")] if not df.empty else []
+        # длинные списки id — частями (08.12.2026: 422 «sql не длиннее 65 535 символов» на 33 080 файлах)
+        return await rm_sql.fetch_rows(self.data_fetcher, name, head=head, conv=_none, **lists)
 
     def _with_url(self, r: Dict[str, Any]) -> Dict[str, Any]:
         """Добавляет ссылку для скачивания: хранилище внешней системы (``path``) или ЕИС (``source_url``)."""
