@@ -331,9 +331,9 @@ RM_HISTORY_RULES_BY_STAGE = True
 # день недели пересчёта затухания в ряду закупки (0 — понедельник, как rm_decay_task; None — без таких точек)
 RM_HISTORY_DECAY_WEEKDAY = 0
 # окружения, где ряд отправляется в журнал внешней системы (PUT /api/risk-monitoring/ai-analysis-log/history).
-# Метод выложен на stage 06.12.2026; prod добавить после выкладки у Артура
+# Метод выложен на stage 06.12.2026, на prod — 08.12.2026
 # dev — контейнер стейджа (APP_ENV / environment запроса = dev, 07.12.2026): пишет в ту же систему, что и PATCH
-RM_HISTORY_PUSH_ENVS = ("stage", "staging", "dev")
+RM_HISTORY_PUSH_ENVS = ("stage", "staging", "dev", "prod", "production")
 RM_HISTORY_PUSH_BATCH = 500             # точек в одном PUT (предел API)
 # Аналитика организаций на даты (POST /risk-monitoring/organisations/history): ряд по дням (01.12.2026), организации
 # группами (срезы закупок на дату — один запрос на группу); дольше бюджета — остаток уходит в новую задачу
