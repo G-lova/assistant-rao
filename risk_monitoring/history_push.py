@@ -114,6 +114,10 @@ async def push(api: Any, env: str, kind: str, record_id: int, series: Sequence[D
         for b in batches(rows, since, through, settings.RM_HISTORY_PUSH_BATCH):
             res = await api.put_history(TABLES[kind], record_id, b["rows"], b["since"], b["through"])
             data = res.get("data") if isinstance(res.get("data"), dict) else res
+            if not isinstance(data, dict) or ("deleted" not in data and "inserted" not in data):
+                # 200 без счётчиков (08.12.2026: stage отвечал так на весь полный проход, а в журнале — ни строки) —
+                # не успех: текст ответа — в ошибку, чтобы было видно, что вернул метод
+                raise ValueError(f"ответ без deleted/inserted: {str(res)[:300]}")
             total["deleted"] += int(data.get("deleted") or 0)
             total["inserted"] += int(data.get("inserted") or 0)
             total["batches"] += 1

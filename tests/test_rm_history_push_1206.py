@@ -180,6 +180,15 @@ class PushTest(unittest.TestCase):
         res = asyncio.run(history_push.push(Api(), "stage", "contract", 26, [{"as_of": "2026-11-20"}]))
         self.assertIn("HTTP 404", res["error"])
 
+    def test_push_without_counters_is_error(self):
+        """200 без deleted/inserted — ошибка с текстом ответа, а не «0/0» (08.12.2026)."""
+        class Api:
+            async def put_history(s, *a):
+                return {"message": "Nothing to update"}
+
+        res = asyncio.run(history_push.push(Api(), "stage", "contract", 26, [{"as_of": "2026-11-20"}]))
+        self.assertIn("Nothing to update", res["error"])
+
 
 if __name__ == "__main__":
     unittest.main()
