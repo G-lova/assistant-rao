@@ -8,7 +8,10 @@
 * состояние закупки на дату — ряд «история на даты» (``source = history``), если он посчитан, иначе последний
   живой срез;
 * **изменения** — вошли в красную зону и вышли из неё, новые в мониторинге (на начало состояния не было), рост и
-  снижение балла, коды рисков, появившиеся и снятые за период.
+  снижение балла, коды рисков, появившиеся и снятые за период;
+* **вошли в красную зону** (08.12.2026) — по дням, как плитка дашборда «Перешли в красную зону» и сводки дня,
+  недели и месяца: закупка, которая хотя бы в один день периода перешла в красную зону (в том числе новая с первой
+  оценкой в красной и вышедшая из неё к концу периода), — один раз. Без срезов за период — по началу и концу.
 
 Только код и внутренняя БД; внешняя система не меняется. Чистые функции; данные готовит эндпоинт
 ``GET /risk-monitoring/summary/range``.
@@ -19,7 +22,7 @@ from typing import Any, Dict, List, Optional
 
 from risk_monitoring import risk_catalog
 
-SCHEMA_VERSION = "rm-range-1"
+SCHEMA_VERSION = "rm-range-2"   # 08.12.2026: to_red по дням (rule, still_red, net)
 ZONES = ("green", "yellow", "red")
 ZONE_NAMES = {"green": "зелёная", "yellow": "жёлтая", "red": "красная"}
 
@@ -33,6 +36,41 @@ def merge_states(history: Dict[int, Dict[str, Any]], any_source: Dict[int, Dict[
     """Состояние на дату: ряд «история на даты», где он есть, иначе любой последний срез."""
     out = dict(any_source)
     out.update(history)
+    return out
+
+
+def days_to_red(start: Dict[int, Dict[str, Any]], rows: Dict[int, List[Dict[str, Any]]],
+                history_ids: Optional[set] = None) -> Dict[int, Dict[str, Any]]:
+    """Закупки, которые хотя бы в один день периода перешли в красную зону (08.12.2026).
+
+    Правило плитки «Перешли в красную зону» и сводок дня, недели и месяца: на дату — одна точка (рассчитанная
+    последней); переход — точка красная, а предыдущая (или состояние на начало) не красная или её нет. У закупки с
+    рядом «история на даты» берутся только его точки — так же состояние на дату выбирает :func:`merge_states`.
+
+    Args:
+        start: Состояние на конец дня перед началом периода (``id → срез``).
+        rows: Срезы за период (``id → [{as_of, source, zone, score}]`` по дате и порядку записи).
+        history_ids: Закупки, у которых состояние берётся из ряда «история на даты» (есть такой срез на начало).
+
+    Returns:
+        Dict[int, Dict[str, Any]]: ``id → {on, score}`` — день первого перехода в периоде и балл в этот день.
+    """
+    history_ids = history_ids or set()
+    out: Dict[int, Dict[str, Any]] = {}
+    for cid, items in rows.items():
+        hist = cid in history_ids or any(r.get("source") == "history" for r in items)
+        if hist:
+            items = [r for r in items if r.get("source") == "history"]
+        by_day: Dict[str, Dict[str, Any]] = {}
+        for r in items:                       # по порядку записи: последняя за дату перезаписывает прежние
+            by_day[r["as_of"]] = r
+        prev = (start.get(cid) or {}).get("zone")
+        for day in sorted(by_day):
+            zone = by_day[day].get("zone")
+            if zone == "red" and prev != "red":
+                out[cid] = {"on": day, "score": by_day[day].get("score")}
+                break                          # закупка считается один раз — по первому переходу
+            prev = zone
     return out
 
 
@@ -51,7 +89,8 @@ def _score(s: Optional[Dict[str, Any]]) -> Optional[float]:
 
 
 def build(start: Dict[int, Dict[str, Any]], end: Dict[int, Dict[str, Any]], since: str, until: str,
-          cards: Optional[Dict[int, Dict[str, Any]]] = None, top: int = 10, min_delta: float = 5.0) -> Dict[str, Any]:
+          cards: Optional[Dict[int, Dict[str, Any]]] = None, top: int = 10, min_delta: float = 5.0,
+          entered_red: Optional[Dict[int, Dict[str, Any]]] = None) -> Dict[str, Any]:
     """Сводка за период из состояний на начало и на конец.
 
     Args:
@@ -62,6 +101,8 @@ def build(start: Dict[int, Dict[str, Any]], end: Dict[int, Dict[str, Any]], sinc
         cards: Реквизиты закупок для списков (``number``, ``customer_name``, ``subject``).
         top: Сколько закупок в списках.
         min_delta: Рост или снижение балла не меньше стольких пунктов — в списки изменений.
+        entered_red: Переходы в красную зону по дням (:func:`days_to_red`). Задан — ``to_red`` считается по нему
+            (правило плитки и сводок месяца), иначе — красные на конец и не красные на начало.
 
     Returns:
         Dict[str, Any]: ``period``, ``contracts`` (на начало, на конец, новые, изменились), ``zones`` (на начало и
@@ -97,9 +138,18 @@ def build(start: Dict[int, Dict[str, Any]], end: Dict[int, Dict[str, Any]], sinc
         old_set, new_set = set((s or {}).get("risk_codes") or []), set(e.get("risk_codes") or [])
         new_codes.update(new_set - old_set)
         closed_codes.update(old_set - new_set)
+    net_to_red = len(to_red)
+    rule = "start_end"
+    if entered_red is not None:
+        # переходы по дням (08.12.2026): в списке и вышедшие к концу периода; зона на конец — в ``now``
+        rule = "days"
+        to_red = [item(cid, score_from=_score(start.get(cid)), score_to=_score(end.get(cid)),
+                       was=(start.get(cid) or {}).get("zone"), new=cid not in start, on=v["on"],
+                       score_red=v.get("score"), now=(end.get(cid) or {}).get("zone"))
+                  for cid, v in entered_red.items()]
     up.sort(key=lambda x: -x["delta"])
     down.sort(key=lambda x: x["delta"])
-    to_red.sort(key=lambda x: -(x["score_to"] or 0))
+    to_red.sort(key=lambda x: -(x.get("score_red") or x["score_to"] or 0))
 
     def codes(c: Counter) -> List[Dict[str, Any]]:
         """Коды рисков с числом закупок, по убыванию."""
@@ -110,7 +160,11 @@ def build(start: Dict[int, Dict[str, Any]], end: Dict[int, Dict[str, Any]], sinc
         "period": {"since": since, "until": until, "start_state_on": day_before(since)},
         "contracts": {"start": len(start), "end": len(end), "new": len(new), "changed": len(changed)},
         "zones": {"start": _zones(start), "end": _zones(end)},
-        "to_red": {"total": len(to_red), "items": to_red[:top]},
+        # rule: days — хотя бы раз за период по дням (как плитка), start_end — по началу и концу;
+        # still_red — из них красные на конец; net — красные на конец и не красные на начало
+        "to_red": {"total": len(to_red), "items": to_red[:top], "rule": rule,
+                   "still_red": sum(1 for x in to_red if (end.get(x["card_id"]) or {}).get("zone") == "red"),
+                   "net": net_to_red},
         "from_red": {"total": len(from_red), "items": from_red[:top]},
         "score_up": {"total": len(up), "items": up[:top]},
         "score_down": {"total": len(down), "items": down[:top]},
@@ -134,8 +188,16 @@ def facts(s: Dict[str, Any]) -> List[str]:
     d2 = date.fromisoformat(p["until"]).strftime("%d.%m.%Y")
     out = [f"За период {d1}–{d2}: закупок с оценкой на начало {_n(c['start'])}, на конец {_n(c['end'])}; "
            f"новых {_n(c['new'])}, оценка изменилась у {_n(c['changed'])}."]
-    out.append(f"В красной зоне: на начало {_n(z['start']['red'])}, на конец {_n(z['end']['red'])}; "
-               f"вошли в красную зону {_n(s['to_red']['total'])}, вышли из неё {_n(s['from_red']['total'])}.")
+    tr = s["to_red"]
+    if tr.get("rule") == "days":
+        # по дням, как плитка «Перешли в красную зону» и сводки месяца (08.12.2026)
+        out.append(f"В красной зоне: на начало {_n(z['start']['red'])}, на конец {_n(z['end']['red'])}; "
+                   f"перешли в красную зону или оказались в ней при первой оценке — {_n(tr['total'])} "
+                   f"(на конец периода в ней {_n(tr['still_red'])}); вышли из неё к концу периода "
+                   f"{_n(s['from_red']['total'])}.")
+    else:
+        out.append(f"В красной зоне: на начало {_n(z['start']['red'])}, на конец {_n(z['end']['red'])}; "
+                   f"вошли в красную зону {_n(tr['total'])}, вышли из неё {_n(s['from_red']['total'])}.")
     if s["score_up"]["total"] or s["score_down"]["total"]:
         out.append(f"Балл вырос у {_n(s['score_up']['total'])} закупок, снизился у {_n(s['score_down']['total'])}.")
     if s["new_risks"]:

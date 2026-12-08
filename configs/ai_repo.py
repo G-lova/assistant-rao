@@ -595,6 +595,46 @@ class AIRepo:
             return {}
         return {int(r["external_id"]): _load(r["data"]) for r in rows}
 
+    async def snapshots_between(self, env: str, kind: str, since: str, until: str,
+                                external_ids: Optional[Sequence[int]] = None) -> Dict[int, List[Dict[str, Any]]]:
+        """Срезы объектов с датой состояния в ``[since, until]`` — только балл, зона и источник (08.12.2026).
+
+        Для сводки за произвольный период: переходы в красную зону по дням, как у плитки дашборда и сводок месяца.
+
+        Args:
+            env: Окружение.
+            kind: ``contract`` / ``organisation``.
+            since: Дата ``ГГГГ-ММ-ДД`` — не раньше (включительно).
+            until: Дата ``ГГГГ-ММ-ДД`` — не позже (включительно).
+            external_ids: Только эти объекты (по умолчанию — все).
+
+        Returns:
+            Dict[int, List[Dict[str, Any]]]: ``id → [{as_of, source, zone, score}]`` по дате состояния, при равной
+            дате — по порядку записи; таблицы нет — пусто.
+        """
+        from datetime import date as _date
+
+        ids = sorted({int(i) for i in external_ids if i is not None}) if external_ids is not None else None
+        if ids is not None and not ids:
+            return {}
+        try:
+            rows = await self.pool.fetch(
+                "SELECT external_id, as_of, source, zone, score FROM rm_snapshots "
+                "WHERE env = $1 AND kind = $2 AND as_of BETWEEN $3::date AND $4::date "
+                "AND ($5::bigint[] IS NULL OR external_id = ANY($5::bigint[])) "
+                "ORDER BY external_id, as_of, recorded_at, id",
+                env, kind, _date.fromisoformat(since), _date.fromisoformat(until), ids)
+        except Exception as e:  # noqa: BLE001
+            if not _undefined_table(e):
+                raise
+            return {}
+        out: Dict[int, List[Dict[str, Any]]] = {}
+        for r in rows:
+            out.setdefault(int(r["external_id"]), []).append({
+                "as_of": r["as_of"].isoformat(), "source": r["source"], "zone": r["zone"],
+                "score": float(r["score"]) if r["score"] is not None else None})
+        return out
+
     async def rm_snapshots(self, env: str, kind: str, external_id: int, since: Optional[str] = None,
                            until: Optional[str] = None) -> List[Dict[str, Any]]:
         """Срезы объекта по дате состояния (старые первыми); при нескольких срезах на одну дату — все по порядку записи.

@@ -1067,15 +1067,18 @@ async def summary_range(since: str, until: str, organisation_id: Optional[int] =
                          period_months=600)
         ids = await oa.contract_ids([organisation_id]) if organisation_id else None
         prev = rs.day_before(since)
-        start = rs.merge_states(await repo.snapshots_at(env, "contract", prev, ids, source="history"),
-                                await repo.snapshots_at(env, "contract", prev, ids))
+        start_hist = await repo.snapshots_at(env, "contract", prev, ids, source="history")
+        start = rs.merge_states(start_hist, await repo.snapshots_at(env, "contract", prev, ids))
         end = rs.merge_states(await repo.snapshots_at(env, "contract", until, ids, source="history"),
                               await repo.snapshots_at(env, "contract", until, ids))
-        out = rs.build(start, end, since, until)
+        # «вошли в красную зону» — по дням периода, как плитка дашборда и сводки месяца (08.12.2026)
+        entered = rs.days_to_red(start, await repo.snapshots_between(env, "contract", since, until, ids),
+                                 set(start_hist))
+        out = rs.build(start, end, since, until, entered_red=entered)
         listed = sorted({x["card_id"] for k in ("to_red", "from_red", "score_up", "score_down") for x in out[k]["items"]})
         if listed:
             cards = {int(r["id"]): r for r in await oa._safe_query("daily_cards.sql", ids=listed)}
-            out = rs.build(start, end, since, until, cards)
+            out = rs.build(start, end, since, until, cards, entered_red=entered)
     if organisation_id:
         out["organisation_id"] = organisation_id
     return out
