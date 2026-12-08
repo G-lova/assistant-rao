@@ -743,7 +743,10 @@ async def get_snapshots(kind: str, external_id: int, since: Optional[str] = None
                 raise HTTPException(status_code=400, detail="Дата — ГГГГ-ММ-ДД")
     async with AIRepo() as repo:
         try:
-            rows = await repo.rm_snapshots(x_api_database.lower(), kind, external_id, since, until)
+            # staging → stage, production → prod: срезы пишутся под коротким именем (08.12.2026)
+            from configs.settings import normalize_env
+
+            rows = await repo.rm_snapshots(normalize_env(x_api_database), kind, external_id, since, until)
         except Exception as e:  # noqa: BLE001
             if _undefined_table(e):
                 raise HTTPException(status_code=503, detail="Срезы оценки ещё не ведутся: нет таблицы rm_snapshots")
@@ -1052,7 +1055,11 @@ async def summary_range(since: str, until: str, organisation_id: Optional[int] =
     _check_dates(since, until)
     if not since or not until or since > until:
         raise HTTPException(status_code=400, detail="Нужны since ≤ until")
-    env = x_api_database.lower()
+    from configs.settings import normalize_env
+
+    # staging → stage, production → prod: срезы пишутся под коротким именем; без этого сводка по
+    # «staging» читала пустое окружение и отдавала нули (08.12.2026)
+    env = normalize_env(x_api_database)
     async with HTTPClientManager(timeout=120.0) as mgr, AIRepo() as repo:
         from risk_monitoring.org_analyzer import OrgAnalyzer
 

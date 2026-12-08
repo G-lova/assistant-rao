@@ -164,8 +164,10 @@ class PushTest(unittest.TestCase):
 
         series = [{"as_of": "2026-11-20", "score": 80.0, "zone": "red"},
                   {"as_of": "2026-11-21", "score": 50.0, "zone": "yellow"}]
-        self.assertIsNone(asyncio.run(history_push.push(Api(), "prod", "contract", 26, series)))
+        # окружение без метода приёма истории — ряд не отправляется
+        self.assertIsNone(asyncio.run(history_push.push(Api(), "neuro", "contract", 26, series)))
         self.assertTrue(history_push.enabled("dev"))
+        self.assertTrue(history_push.enabled("prod"))     # метод на prod с 08.12.2026
         res = asyncio.run(history_push.push(Api(), "stage", "contract", 26, series))
         self.assertEqual(res, {"deleted": 0, "inserted": 2, "batches": 1})
         self.assertEqual(calls, [("risk_monitoring_contracts", 26, 2, None, None)])
