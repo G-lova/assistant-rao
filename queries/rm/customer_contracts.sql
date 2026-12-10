@@ -30,7 +30,10 @@ SELECT
     JSON_EXTRACT(c.ai_analysis, '$.risks[*].rule_id') AS risk_codes,
     JSON_EXTRACT(c.ai_analysis, '$.risks[*].level') AS risk_levels,
     JSON_EXTRACT(c.ai_analysis, '$.risks[*].confidence') AS risk_confidences,
-    JSON_EXTRACT(c.ai_analysis, '$.risks[*].sources') AS risk_sources
+    JSON_EXTRACT(c.ai_analysis, '$.risks[*].sources') AS risk_sources,
+    -- признаки сговора (10.12.2026): ОКПД2 предмета и сводка заявок итогового протокола
+    JSON_UNQUOTE(JSON_EXTRACT(c.dataset, '$.contract.okpd2_code')) AS okpd2_code,
+    JSON_EXTRACT(c.ai_analysis, '$.collusion.summary') AS collusion
 FROM risk_monitoring_contracts c
 WHERE COALESCE(c.date_public, DATE(c.created_at)) >= ?
   AND c.risk_monitoring_organisation_id IN ({ids})

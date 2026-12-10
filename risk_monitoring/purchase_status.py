@@ -75,8 +75,16 @@ INSPECTION_START_TAGS = {"unplannedCheck", "closedUnplannedCheck", "unplannedEve
                          "closedUnplannedCheckTenderSusp", "complaintVerificationPlan"}
 INSPECTION_CLOSE_TAGS = {"checkResult", "unplannedCheckCancel", "closedUnplannedCheckCancel", "unplannedEventCancel",
                          "complaintVerificationResult"}
-REFUSAL_TAGS = {"contractProcedureUnilateralRefusal", "parContractProcedureUnilateralRefusal"}
-REFUSAL_CANCEL_TAGS = {"contractProcedureUnilateralRefusalCancel", "parContractProcedureUnilateralRefusalCancel"}
+# 10.12.2026: и сведения об одностороннем расторжении в ЦРК (миграция РДИК → ЦРК, схемы 17.0); «Temination» —
+# так тип назван в спецификации ЕИС, правильное написание — на случай исправления
+# сторона одностороннего отказа по типу документа ЕИС (xml_events.REFUSAL_TAG_SIDES; копия — без импорта разбора XML)
+_REFUSAL_TAG_SIDES = {"contractProcedureUnilateralRefusal": "customer", "parContractProcedureUnilateralRefusal": "supplier"}
+CRK_REFUSAL_TAGS = {"ceContractTerminationUnilateralRefusal", "ceClosedContractTerminationUnilateralRefusal",
+                    "cemContractTeminationUnilateralRefusal", "cemClosedContractTeminationUnilateralRefusal",
+                    "cemContractTerminationUnilateralRefusal", "cemClosedContractTerminationUnilateralRefusal"}
+REFUSAL_TAGS = {"contractProcedureUnilateralRefusal", "parContractProcedureUnilateralRefusal"} | CRK_REFUSAL_TAGS
+REFUSAL_CANCEL_TAGS = {"contractProcedureUnilateralRefusalCancel", "parContractProcedureUnilateralRefusalCancel"} | {
+    t + "Cancel" for t in CRK_REFUSAL_TAGS}
 CLAIM_TAGS = {"claimsCorrespondenceNotice", "parClaimsCorrespondenceNotice"}
 EVASION_CODES = {"PUR-013", "CON-012"}
 # Основание РНП по уклонению — только протокол (акт, уведомление) признания участника уклонившимся (07.12.2026).
@@ -136,7 +144,9 @@ def timeline(xmls: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
         out.append({"code": code, "tag": tag, "at": str(ev.get("event_at") or x.get("exact_date") or "")[:19],
                     "action": str(ev.get("suspension_action") or "").upper() or None,
                     "complaint_result": ev.get("complaint_result"), "complaint_number": ev.get("complaint_number"),
-                    "refusal_side": ev.get("refusal_side"),
+                    # сторона по типу документа сильнее сохранённой при разборе XML (10.12.2026): события, разобранные
+                    # до правки, перепроверять не нужно
+                    "refusal_side": _REFUSAL_TAG_SIDES.get(tag) or ev.get("refusal_side"),
                     "xml_id": x.get("id"),
                     "version": x.get("eis_version")})
     out.sort(key=lambda e: (e["at"], int(e.get("version") or 0), int(e.get("xml_id") or 0)))

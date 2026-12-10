@@ -171,7 +171,11 @@ class RnpBasisTest(unittest.TestCase):
 
     @staticmethod
     def refusal(side=None, xid=1, at="2026-06-01"):
-        x = xml(xid, "CON-009", "contractProcedureUnilateralRefusal", at)
+        # тег по стороне (10.12.2026): заказчик — contractProcedure…, поставщик — parContractProcedure…, сторона
+        # не определена — сведения о расторжении в ЦРК (там она берётся из тела XML)
+        tag = {"customer": "contractProcedureUnilateralRefusal", "supplier": "parContractProcedureUnilateralRefusal"
+               }.get(side, "cemContractTeminationUnilateralRefusal")
+        x = xml(xid, "CON-009", tag, at)
         if side:
             x["event"]["refusal_side"] = side
         return x
@@ -204,7 +208,7 @@ class RefusalSideTest(unittest.TestCase):
     def test_side(self):
         from risk_monitoring import xml_events as xe
 
-        tag = "contractProcedureUnilateralRefusal"
+        tag = "cemContractTeminationUnilateralRefusal"    # по телу — только сведения ЦРК (10.12.2026)
         self.assertEqual(xe.refusal_side(tag, {"decision": {"info": "Решение заказчика об одностороннем отказе "
                                                                       "от исполнения контракта"}}), "customer")
         self.assertEqual(xe.refusal_side(tag, {"info": "Решение поставщика (подрядчика, исполнителя) об "
@@ -214,9 +218,34 @@ class RefusalSideTest(unittest.TestCase):
         self.assertIsNone(xe.refusal_side(tag, {"supplierInfo": {"INN": "7700000000"}}))
         self.assertIsNone(xe.refusal_side("contractProcedure", {"initiator": "S"}))
 
+    def test_side_by_tag(self):
+        """10.12.2026: сторону задаёт тип документа ЕИС — решение заказчика и решение поставщика разные документы;
+        текст тела на них не влияет."""
+        from risk_monitoring import xml_events as xe
+
+        body = {"commonInfo": {"terminationReason": "по инициативе поставщика"}}
+        self.assertEqual(xe.refusal_side("contractProcedureUnilateralRefusal", body), "customer")
+        self.assertEqual(xe.refusal_side("parContractProcedureUnilateralRefusal", {}), "supplier")
+        # сведения о расторжении в ЦРК — по телу
+        self.assertEqual(xe.refusal_side("cemContractTeminationUnilateralRefusal", body), "supplier")
+        self.assertIsNone(xe.refusal_side("ceContractTerminationUnilateralRefusal", {}))
+
+    def test_crk_tags(self):
+        """Сведения об одностороннем расторжении в ЦРК — отказ (CON-009) и основание РНП по стороне; их отмена."""
+        from risk_monitoring import doc_kind, risk_catalog
+
+        tag = "cemContractTeminationUnilateralRefusal"
+        self.assertEqual(risk_catalog.TAG_EVENTS.get(tag), "CON-009")
+        self.assertEqual(risk_catalog.TAG_EVENTS.get(tag + "Cancel"), "CON-008")
+        self.assertEqual(doc_kind.xml_group("ceContractTerminationUnilateralRefusal"), "execution")
+        x = xml(1, "CON-009", tag, "2026-06-01")
+        x["event"]["refusal_side"] = "customer"
+        self.assertEqual(ps.flags([x], stage="terminated")["rnp"]["basis"], "customer_refusal")
+        self.assertNotIn("rnp", ps.flags([x, xml(2, "CON-008", tag + "Cancel", "2026-06-05")], stage="execution"))
+
     def test_eis_samples(self):
-        """Схема ЕИС 16.3: получатель решения — сам поставщик → отказ заказчика; получатель другой → поставщика;
-        «По вине поставщика» в terminationReason → заказчика."""
+        """Образцы ЕИС 16.3: решение заказчика (выгрузка Москвы) и решение поставщика (parContractProcedure…,
+        синтетический образец по той же структуре); «По вине поставщика» в сведениях ЦРК → заказчик."""
         from pathlib import Path
 
         from risk_monitoring import xml_events as xe
@@ -229,7 +258,7 @@ class RefusalSideTest(unittest.TestCase):
             self.assertEqual(xe.extract_facts(tag, body).get("refusal_side"), side, name)
         tag, _, body = xe.parse_xml((data / "unilateral_refusal_supplier.xml").read_bytes())
         body["commonInfo"]["terminationReason"] = "По вине поставщика"
-        self.assertEqual(xe.refusal_side(tag, body), "customer")
+        self.assertEqual(xe.refusal_side("cemContractTeminationUnilateralRefusal", body), "customer")
 
 
 if __name__ == "__main__":

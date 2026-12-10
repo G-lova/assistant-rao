@@ -18,6 +18,13 @@
 | заказчик | REG-001 | контракты с поставщиками из реестра 19.28 КоАП на дату контракта |
 | поставщик | REG-001 | действующая запись в реестре 19.28 КоАП |
 | поставщик | BEH-002 | доля расторгнутых контрактов ≥ ``SUPPLIER_TERMINATION_SHARE`` или доля демпинга ≥ 50 % |
+| заказчик | BEH-005 | ротация победителей по классу ОКПД2 (``collusion.rotation``) |
+| заказчик | BEH-003 | повторяющийся сценарий «подставные предложения + изменение контракта» (``collusion.scenario``) |
+| поставщик | NET-003 | контракты после уклонения одного и того же участника (``collusion.evasion_pairs``) |
+
+Признаки сговора (10.12.2026) — в блоке ``collusion`` секции; в риски и балл — только при ``COLLUSION_IN_SCORE``.
+Раздел рынка (NET-004) отложен: нужны закупки всех заказчиков региона по предмету, а в БД — только заказчики на
+мониторинге.
 """
 from collections import Counter, defaultdict
 from datetime import date
@@ -252,6 +259,49 @@ def _complaint_risks(m: Dict[str, Any], role: str, settings: Any) -> List[Dict[s
     return []
 
 
+def _collusion(role: str, contracts: Sequence[Dict[str, Any]], settings: Any) -> Dict[str, Any]:
+    """Блок ``collusion`` секции и риски по признакам сговора (:mod:`risk_monitoring.collusion`).
+
+    Returns:
+        Dict[str, Any]: ``block`` (для дашборда: ``bids``, ``rotation`` / ``scenario`` или ``evasion_pairs``,
+        ``signals`` — риски, ``in_score``) и ``risks`` (в балл; пусто, пока ``COLLUSION_IN_SCORE`` выключен).
+    """
+    from risk_monitoring import collusion
+
+    risks: List[Dict[str, Any]] = []
+    block: Dict[str, Any] = {"bids": collusion.cover_stats(contracts)}
+    if role == "customer":
+        rot = collusion.rotation(contracts, settings, _competitive)
+        sc = collusion.scenario(contracts, settings)
+        block.update(rotation=rot, scenario=sc)
+        for g in rot[:3]:
+            names = ", ".join(w.get("name") or w["inn"] for w in g["winners"])
+            risks.append(_risk("BEH-005", f"Ротация победителей по ОКПД2 {g['okpd2']}: {len(g['winners'])} поставщика "
+                                          f"({names}) выиграли {round(100 * g['share'])} % из {g['purchases']} закупок "
+                                          f"по очереди, средняя скидка {g['avg_discount_pct']:.2f} %",
+                               0.6, [{"src": "aggregate", "signal": "rotation", **{k: g[k] for k in
+                                      ("okpd2", "purchases", "share", "max_streak", "avg_discount_pct", "winners")}}],
+                               ["Проверить связи победителей (адреса, руководители, учредители, IP-адреса подачи)",
+                                "Сравнить заявки проигравших: не подаются ли они «для вида»"], confidence=0.7))
+        if sc:
+            risks.append(_risk("BEH-003", f"Повторяющийся сценарий: в {len(sc)} закупках при нескольких допущенных "
+                                          f"заявках цена почти не снизилась, а затем контракт изменён",
+                               0.5, [{"src": f"contract:{h['contract_id']}", "signal": "scenario", **h} for h in sc[:5]],
+                               ["Проверить основания изменения контрактов и победителей этих закупок"], confidence=0.7))
+    else:
+        pairs = collusion.evasion_pairs(contracts, settings)
+        block["evasion_pairs"] = pairs
+        for pr in pairs[:3]:
+            risks.append(_risk("NET-003", f"Контракт заключён после уклонения участника ИНН {pr['evaded_inn']} — "
+                                          f"{pr['times']} раза",
+                               0.6, [{"src": f"contract:{c['contract_id']}", "signal": "evasion_pair",
+                                      "evaded_inn": pr["evaded_inn"]} for c in pr["contracts"][:5]],
+                               ["Проверить связь поставщика с уклонившимся участником"], confidence=0.7))
+    in_score = bool(getattr(settings, "COLLUSION_IN_SCORE", False))
+    block.update(signals=risks, in_score=in_score)
+    return {"block": block, "risks": risks if in_score else []}
+
+
 def customer_section(contracts: Sequence[Dict[str, Any]], black: Sequence[Dict[str, Any]], settings: Any,
                      previous_score: Optional[float] = None,
                      complaint_items: Sequence[Dict[str, Any]] = (),
@@ -322,7 +372,9 @@ def customer_section(contracts: Sequence[Dict[str, Any]], black: Sequence[Dict[s
 
         m["control_checks"] = check_metrics
         risks += control_checks.customer_risks(check_metrics, settings)
-    sec = _finish(m, risks, previous_score, settings, top_suppliers=top)
+    coll = _collusion("customer", contracts, settings)
+    risks += coll["risks"]
+    sec = _finish(m, risks, previous_score, settings, top_suppliers=top, collusion=coll["block"])
     if getattr(settings, "CUSTOMER_SCORE_MODEL", "aggregate") == "quality":
         model = customer_quality(contracts, sec["score"], settings)
         sec["behaviour_score"] = sec["score"]
@@ -410,7 +462,9 @@ def supplier_section(contracts: Sequence[Dict[str, Any]], black: Sequence[Dict[s
         # известное участие: закупки, где поставщик победил или подал жалобу
         m["known_participations"] = len({str(c.get("number")) for c in contracts if c.get("number")}
                                         | {c["purchase_number"] for c in complaint_items if c.get("purchase_number")})
-    return _finish(m, risks, previous_score, settings, top_customers=top,
+    coll = _collusion("supplier", contracts, settings)
+    risks += coll["risks"]
+    return _finish(m, risks, previous_score, settings, top_customers=top, collusion=coll["block"],
                    registry=[{"black_list_id": b.get("id"), "deal_number": b.get("deal_number"),
                               "date_begin": str(b.get("date_begin"))[:10]} for b in active],
                    rnp=[{"rnp_entry_id": e.get("id"), "reg_number": e.get("reg_number"), "fz": e.get("fz"),

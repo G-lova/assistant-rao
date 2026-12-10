@@ -20,6 +20,8 @@
   ``POST /risk-monitoring/contracts/history/all`` — то же по всем проанализированным закупкам (фоном, страницами),
   ``GET /risk-monitoring/contracts/history/all`` — ход прохода;
 * ``POST /risk-monitoring/decay/recalc`` — пересчёт затухания всех закупок вне расписания;
+* ``POST /risk-monitoring/bids/backfill`` — догрузка заявок прошлых итоговых протоколов во внутреннюю таблицу
+  ``rm_bids`` (признаки сговора), ``GET /risk-monitoring/bids/backfill`` — ход догрузки;
 * ``POST /risk-monitoring/rules/recalc`` — разовая пересборка закупок, чьи правила портала расходятся с результатом;
 * ``POST /risk-monitoring/organisations/history`` — аналитика организаций на каждый день (ряд срезов);
 * ``GET /risk-monitoring/summary/range?since=&until=`` — сводка за произвольный период по срезам оценки;
@@ -923,6 +925,39 @@ async def decay_recalc(x_api_database: str = Header(default="dev", alias="X-API-
 
     task = rm_decay_task.apply_async(args=[x_api_database], queue="risk_monitoring")
     return {"task_id": task.id, "status": "queued"}
+
+
+@router.post("/bids/backfill", status_code=status.HTTP_202_ACCEPTED)
+async def bids_backfill(restart: bool = False,
+                        x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Догрузка заявок прошлых итоговых протоколов и уклонившихся участников в ``rm_bids`` (10.12.2026).
+
+    Новые протоколы попадают в ``rm_bids`` при анализе XML; этот проход читает уже загруженные XML (страницами по
+    500, фоном). Оценки, результаты XML и внешняя БД не меняются, поэтому режим отладки не нужен; признаки появятся
+    в закупках при следующем анализе (``POST /contracts/analysis`` с ``analyze_documents: false``).
+
+    Args:
+        restart: Начать сначала, даже если проход идёт.
+        x_api_database: Окружение внешней системы.
+
+    Returns:
+        dict: Ход прохода (``status``, ``xml``, ``rows``, ``errors``, ``after_id``) и ``started``.
+    """
+    from risk_monitoring.tasks import start_bids_backfill
+
+    return await start_bids_backfill(x_api_database, restart=restart)
+
+
+@router.get("/bids/backfill")
+async def bids_backfill_status(x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Ход догрузки заявок: ``status`` (``running`` / ``done``), ``xml``, ``rows``, ``errors``, ``after_id``."""
+    from configs.ai_repo import AIRepo
+    from risk_monitoring.tasks import BIDS_RUN_KIND
+
+    env = x_api_database.lower()   # как в задаче и анализаторах
+    async with AIRepo() as repo:
+        got = (await repo.get_rm_results(env, BIDS_RUN_KIND, [0])).get(0) or {}
+    return got.get("ai_analysis") or {"status": "never"}
 
 
 class OrgHistoryRequest(BaseModel):

@@ -533,11 +533,17 @@ def extract_facts(tag: str, body: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in f.items() if v not in (None, "", [])}
 
 
-# Кто принял решение об одностороннем отказе (07.12.2026). В РНП включают поставщика при отказе ЗАКАЗЧИКА из-за
-# существенного нарушения (ч. 16 ст. 95 44-ФЗ); отказ поставщика (ч. 19 ст. 95) к РНП не ведёт. Обе стороны
-# размещают решение в ЕИС одним типом документа (contractProcedureUnilateralRefusal), поэтому сторона ищется в теле:
-# поля с указанием инициатора и формулировки «решение заказчика / поставщика (подрядчика, исполнителя)».
+# Кто принял решение об одностороннем отказе. В РНП включают поставщика при отказе ЗАКАЗЧИКА из-за существенного
+# нарушения (ч. 16 ст. 95 44-ФЗ); отказ поставщика (ч. 19 ст. 95) к РНП не ведёт.
+# 10.12.2026: сторону задаёт тип документа — спецификация ЕИС «Интеграционные контроли … Односторонний отказ (РДИК)»:
+# contractProcedureUnilateralRefusal — решение, «сформированное заказчиком», parContractProcedureUnilateralRefusal —
+# «сформированное поставщиком» (20 реальных решений выгрузки Москвы 26.10.2026 — все заказчика). Разбор тела
+# (причина, получатель, формулировки) — только для документов, где тег стороны не задаёт: сведения об одностороннем
+# расторжении в ЦРК (cemContractTeminationUnilateralRefusal — так в спецификации, ceContractTerminationUnilateral-
+# Refusal — схемы 17.0), их размещает заказчик о решении любой стороны.
 REFUSAL_TAG_RE = re.compile(r"UnilateralRefusal$")
+REFUSAL_TAG_SIDES = {"contractProcedureUnilateralRefusal": "customer",
+                     "parContractProcedureUnilateralRefusal": "supplier"}
 REFUSAL_SIDE_FIELDS_RE = re.compile(r"^(initiator|decisionMaker|decisionAuthor|refusalSide|refusalBy|side|partyType|"
                                     r"refusalInitiator|refusalParty|initiatorType)$", re.I)
 REFUSAL_SIDE_VALUES = (("supplier", re.compile(r"^(S|P|SUPPLIER|PARTICIPANT|EXECUTOR|CONTRACTOR)$|поставщик|"
@@ -577,9 +583,11 @@ def _participant_names(body: Dict[str, Any]) -> List[str]:
 def refusal_side(tag: str, body: Dict[str, Any]) -> Optional[str]:
     """Сторона одностороннего отказа от исполнения контракта: ``customer`` / ``supplier`` / ``None`` (не определена).
 
-    Схема ЕИС ``contractProcedureUnilateralRefusal`` (URTypes, 16.3; выгрузка Москвы 26.10.2026, 20 решений) поля
-    «кто принял решение» не содержит. В ``commonInfo/participantInfo`` — всегда поставщик (участник контракта), в
-    ``printFormFieldsInfo/recipientName`` — получатель решения. Признаки по порядку:
+    0. Тег документа (``REFUSAL_TAG_SIDES``, 10.12.2026): решение заказчика и решение поставщика — разные типы
+       документов ЕИС. Признаки ниже — для сведений о расторжении в ЦРК, где тег стороны не задаёт.
+
+    Поля «кто принял решение» в схеме нет (URTypes, 16.3). В ``commonInfo/participantInfo`` — всегда поставщик
+    (участник контракта), в ``printFormFieldsInfo/recipientName`` — получатель решения. Признаки по порядку:
 
     1. ``commonInfo/terminationReason``: «По вине поставщика», «Заказчиком принято решение …», «по инициативе
        Заказчика» — заказчик; «по вине заказчика», «по инициативе поставщика» — поставщик;
@@ -597,6 +605,8 @@ def refusal_side(tag: str, body: Dict[str, Any]) -> Optional[str]:
     """
     if not REFUSAL_TAG_RE.search(tag or ""):
         return None
+    if tag in REFUSAL_TAG_SIDES:
+        return REFUSAL_TAG_SIDES[tag]
     reason = str((body.get("commonInfo") or {}).get("terminationReason") or "")
     if REFUSAL_REASON_CUSTOMER_RE.search(reason) and not REFUSAL_REASON_SUPPLIER_RE.search(reason):
         return "customer"

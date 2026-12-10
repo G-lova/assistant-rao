@@ -27,7 +27,10 @@ SELECT
     JSON_UNQUOTE(JSON_EXTRACT(c.dataset, '$.supplier.post_stat')) AS supplier_status,
     JSON_EXTRACT(c.ai_analysis, '$.profile.score') AS score,
     JSON_UNQUOTE(JSON_EXTRACT(c.ai_analysis, '$.profile.zone')) AS zone,
-    JSON_EXTRACT(c.ai_analysis, '$.risks[*].rule_id') AS risk_codes
+    JSON_EXTRACT(c.ai_analysis, '$.risks[*].rule_id') AS risk_codes,
+    -- признаки сговора (10.12.2026): ОКПД2 предмета и сводка заявок итогового протокола
+    JSON_UNQUOTE(JSON_EXTRACT(c.dataset, '$.contract.okpd2_code')) AS okpd2_code,
+    JSON_EXTRACT(c.ai_analysis, '$.collusion.summary') AS collusion
 FROM risk_monitoring_contracts c
 WHERE COALESCE(c.date_public, DATE(c.created_at)) >= ?
   AND JSON_UNQUOTE(JSON_EXTRACT(c.dataset, '$.supplier.post_inn')) IN ({inns})

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <!-- Решение поставщика об одностороннем отказе (синтетический образец по структуре выгрузки ЕИС, Москва, 26.10.2026; данные обезличены) -->
 <ns3:export xmlns:ns3="http://zakupki.gov.ru/oos/export/1" xmlns:ns4="http://zakupki.gov.ru/oos/common/1" xmlns:ns12="http://zakupki.gov.ru/oos/URTypes/1">
-    <ns3:contractProcedureUnilateralRefusal schemeVersion="16.3">
+    <ns3:parContractProcedureUnilateralRefusal schemeVersion="16.3">
         <ns12:uuid>00000000000000000000000000000001</ns12:uuid>
         <ns12:commonInfo>
             <ns12:regNumber>1773422302826000152</ns12:regNumber>
@@ -29,5 +29,5 @@
         <ns12:printFormFieldsInfo>
             <ns12:recipientName>ГБУЗ «ТЕСТОВАЯ БОЛЬНИЦА»</ns12:recipientName>
         </ns12:printFormFieldsInfo>
-    </ns3:contractProcedureUnilateralRefusal>
+    </ns3:parContractProcedureUnilateralRefusal>
 </ns3:export>

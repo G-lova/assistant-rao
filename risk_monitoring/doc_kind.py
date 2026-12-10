@@ -97,7 +97,11 @@ def xml_group(tag: Optional[str], owner_type: Optional[str] = None) -> str:
     owner = (owner_type or "").lower()
     if "protocol" in t or tag in ("fcsPlacementResult", "fcsProposalsResult"):
         return "protocol"
-    if t.startswith(("contractprocedure", "pprf615contractprocedure", "performancecontract")):
+    # исполнение и расторжение: РДИК, а также ЦРК (10.12.2026: схемы 17.0 — сведения об исполнении, неустойках,
+    # оплате, расторжении — ce*/cem*/cp*Termination*) и документы поставщика (parContractProcedure*)
+    if t.startswith(("contractprocedure", "pprf615contractprocedure", "performancecontract", "parcontractprocedure",
+                     "cecontract", "ceclosedcontract", "cemcontract", "cemclosedcontract",
+                     "cpcontracttermination", "cpclosedcontracttermination")):
         return "execution"
     if tag in risk_catalog.CONTRACT_TAGS or t.startswith("contract"):
         return "contract"
