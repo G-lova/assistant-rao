@@ -63,3 +63,19 @@ class DatedExclusionsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DatedHashTest(unittest.TestCase):
+    """Отпечаток закупки: только исключения с периодом действия."""
+
+    def test_hash_part(self):
+        from risk_monitoring.contract_package import _dated_exclusions
+
+        real = rx.active
+        quote = {"method_code": "EZK20", "method": "Запрос котировок в электронной форме"}
+        with mock.patch.object(rx, "active", lambda exc, on=None: real(exc, "2026-12-10")):
+            self.assertEqual(_dated_exclusions({"pz_p5": 1}, quote), (["pz_p5:quotation_no_antidumping"],))
+            # исключение без периода (FIN-005 при ЕП) в отпечаток не входит — отпечатки таких закупок прежние
+            self.assertEqual(_dated_exclusions({"pz_p2": 1}, {"method_code": "EP44", "method": "единственный"}), ())
+        with mock.patch.object(rx, "active", lambda exc, on=None: real(exc, "2028-01-01")):
+            self.assertEqual(_dated_exclusions({"pz_p5": 1}, quote), ())

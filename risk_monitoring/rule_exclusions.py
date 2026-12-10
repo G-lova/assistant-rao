@@ -227,8 +227,24 @@ def data_checks(values: Optional[Dict[str, Any]], passport: Optional[Dict[str, A
             out[key] = {"status": "excluded", "reason": f"Способ закупки: {name or code}.", "version": cfg.get("version"),
                         "exclusion_id": exc["id"], "exclusion": exc["title"], "norm": exc["norm"],
                         "evidence": {"src": "eis", "field": "method", "fragment": name or code}}
+            if exc.get("valid_from") or exc.get("valid_to"):
+                out[key]["dated"] = True     # действует в период — входит в отпечаток закупки (dated_data_exclusions)
             break
     return out
+
+
+def dated_data_exclusions(values: Optional[Dict[str, Any]], passport: Optional[Dict[str, Any]]) -> List[str]:
+    """Действующие сейчас исключения по полям паспорта с периодом действия (``показатель:исключение``; 10.12.2026).
+
+    Входят в отпечаток закупки (``input_hash``): закупка пересобирается без ``force``, когда такое исключение
+    начинает или перестаёт действовать (например, демпинг в запросе котировок — до 01.01.2028). Исключения без
+    периода в отпечаток не входят — иначе сменились бы отпечатки всех закупок с ними.
+    """
+    try:
+        return sorted(f"{k}:{v['exclusion_id']}" for k, v in data_checks(values, passport).items() if v.get("dated"))
+    except Exception as e:  # noqa: BLE001 — справочник недоступен: отпечаток как раньше
+        logger.warning(f"Исключения по полям паспорта не проверены: {type(e).__name__}: {e}")
+        return []
 
 
 def apply_checks(risks: List[Dict[str, Any]], checks: Dict[str, Dict[str, Any]], settings: Any) -> int:

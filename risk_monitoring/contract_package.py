@@ -1085,6 +1085,14 @@ def profile(risks: Sequence[Dict[str, Any]], previous_score: Optional[float] = N
     }
 
 
+def _dated_exclusions(values: Optional[Dict[str, Any]], p: Dict[str, Any]) -> Tuple[List[str], ...]:
+    """Часть отпечатка: исключения по полям паспорта с периодом действия (пусто — отпечаток прежний; 10.12.2026)."""
+    from risk_monitoring.rule_exclusions import dated_data_exclusions
+
+    dated = dated_data_exclusions(values, p)
+    return (dated,) if dated else ()
+
+
 def input_hash(*parts: Any) -> str:
     """Хэш входных данных анализа: если он не изменился, закупку не пересчитываем."""
     raw = json.dumps(parts, ensure_ascii=False, sort_keys=True, default=str)
@@ -1274,5 +1282,6 @@ def build_contract_analysis(*, card: Dict[str, Any], files: Sequence[Dict[str, A
         "confirmed_codes": sorted(confirmed),
         "rejected_codes": sorted(rejected),
         "input_hash": input_hash(p, [(r["rule_id"], r.get("level"), r.get("confidence")) for r in risks],
-                                 [e.get("xml_id") for e in events], sorted(confirmed), RESULT_FORMAT),
+                                 [e.get("xml_id") for e in events], sorted(confirmed), RESULT_FORMAT,
+                                 *_dated_exclusions(values, p)),
     }
