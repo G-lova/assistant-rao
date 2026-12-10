@@ -1715,3 +1715,98 @@ def rm_reparse_checks_task(self, environment: str, since: str, push: bool = True
     out = asyncio.run(_pulsed(run(), self.name, self.request.id))
     logger.info(f"Риск-мониторинг, пересборка фактов проверок с {since}: {out}")
     return out
+
+
+# --- догрузка заявок итоговых протоколов в rm_bids (признаки сговора, 10.12.2026) ---------------------------------
+
+BIDS_RUN_KIND = "bids_backfill_run"   # ai_rm_results: ход догрузки (одна строка на окружение, id 0)
+
+
+async def bids_backfill_step(environment: str, after_id: int = 0) -> Dict[str, Any]:
+    """Одна страница догрузки: XML итоговых протоколов и уклонения после ``after_id`` → строки ``rm_bids``.
+
+    Только читает XML из архивов ЕИС и пишет внутреннюю таблицу: результаты XML и закупок, оценки и внешняя БД не
+    меняются, поэтому режим отладки не нужен. Повторный запуск не дублирует строки (замена по XML).
+
+    Args:
+        environment: Окружение.
+        after_id: id XML, после которого продолжать.
+
+    Returns:
+        Dict[str, Any]: ``xml`` (прочитано), ``rows`` (строк записано), ``errors``, ``after_id`` (последний id
+        страницы; ``None`` — страниц больше нет).
+    """
+    from configs.ai_repo import AIRepo
+    from configs.http_client_manager import HTTPClientManager
+    from risk_monitoring import collusion, xml_events
+    from risk_monitoring.xml_event_analyzer import XmlEventAnalyzer
+
+    env = environment.lower()
+    out = {"xml": 0, "rows": 0, "errors": 0, "after_id": None}
+    async with HTTPClientManager(timeout=180.0) as mgr, AIRepo() as repo:
+        an = XmlEventAnalyzer(mgr, environment, push_results=False, use_llm=False, repo=repo)
+        try:
+            ids = [int(r["id"]) for r in await an._query("bid_xml_ids.sql", head=[int(after_id)],
+                                                          tags=sorted(collusion.EVASION_TAGS))]
+            if not ids:
+                return out
+            out["after_id"] = ids[-1]
+            for row in await an._meta(ids):
+                try:
+                    tag, _, body, _ = await an._parse(row)
+                    facts = xml_events.extract_facts(tag, body)
+                    rows = collusion.bid_rows(env, int(row["id"]), row.get("risk_monitoring_contract_id"), tag,
+                                              facts.get("published_at") or facts.get("doc_date") or row.get("exact_date"),
+                                              collusion.extract_bids(tag, body), collusion.evasion_party(tag, facts))
+                    out["rows"] += await repo.replace_bids(env, int(row["id"]), rows)
+                    out["xml"] += 1
+                except Exception as e:  # noqa: BLE001 — один XML не останавливает догрузку
+                    out["errors"] += 1
+                    logger.warning(f"Заявки XML {row.get('id')} не догружены: {type(e).__name__}: {e}")
+        finally:
+            an.archives.close()
+    return out
+
+
+@celery_app.task(bind=True, name="rm_bids_backfill_task", soft_time_limit=10500, time_limit=10800)
+def rm_bids_backfill_task(self, environment: str, after_id: int = 0) -> Dict[str, Any]:
+    """Догрузка заявок в ``rm_bids`` по страницам: страница → следующая задача, пока XML не кончатся. Ход — в
+    ``ai_rm_results`` (``BIDS_RUN_KIND``, id 0): ``after_id``, накопленные ``xml`` / ``rows`` / ``errors``."""
+    out = asyncio.run(_pulsed(bids_backfill_step(environment, after_id), self.name, self.request.id))
+    asyncio.run(_bids_progress(environment, out))
+    if out.get("after_id"):
+        rm_bids_backfill_task.apply_async(args=[environment, out["after_id"]], queue="risk_monitoring")
+    else:
+        logger.info(f"Догрузка заявок ({environment}) завершена")
+    return out
+
+
+async def _bids_progress(environment: str, step: Dict[str, Any]) -> None:
+    """Накопленный ход догрузки заявок (``status``: ``running`` / ``done``)."""
+    from configs.ai_repo import AIRepo
+
+    env = environment.lower()
+    async with AIRepo() as repo:
+        state = ((await repo.get_rm_results(env, BIDS_RUN_KIND, [0])).get(0) or {}).get("ai_analysis") or {}
+        for k in ("xml", "rows", "errors"):
+            state[k] = int(state.get(k) or 0) + int(step.get(k) or 0)
+        state.update(after_id=step.get("after_id") or state.get("after_id"), updated_at=_now_iso(),
+                     status="running" if step.get("after_id") else "done")
+        await repo.save_rm_result(env, BIDS_RUN_KIND, 0, state, False)
+
+
+async def start_bids_backfill(environment: str, restart: bool = False) -> Dict[str, Any]:
+    """Запуск догрузки заявок (эндпоинт): идущая не перезапускается без ``restart``; ``restart`` — с начала."""
+    from configs.ai_repo import AIRepo
+
+    env = environment.lower()
+    async with AIRepo() as repo:
+        state = ((await repo.get_rm_results(env, BIDS_RUN_KIND, [0])).get(0) or {}).get("ai_analysis") or {}
+        if state.get("status") == "running" and not restart:
+            return {**state, "started": False}
+        after = 0 if restart or state.get("status") != "running" else int(state.get("after_id") or 0)
+        state = {"status": "running", "xml": 0, "rows": 0, "errors": 0, "after_id": after,
+                 "started_at": _now_iso(), "updated_at": _now_iso()}
+        await repo.save_rm_result(env, BIDS_RUN_KIND, 0, state, False)
+    rm_bids_backfill_task.apply_async(args=[environment, after], queue="risk_monitoring")
+    return {**state, "started": True}

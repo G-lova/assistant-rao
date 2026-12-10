@@ -595,6 +595,91 @@ class AIRepo:
             return {}
         return {int(r["external_id"]): _load(r["data"]) for r in rows}
 
+    # --- заявки итоговых протоколов и уклонившиеся (rm_bids, миграция 018; признаки сговора, 10.12.2026) ---
+    _bids_create_tried = False
+    _bids_off = False
+
+    async def _create_bids_table(self) -> bool:
+        """Создаёт ``rm_bids`` текстом миграции 018 (``IF NOT EXISTS``); одна попытка на процесс."""
+        from pathlib import Path
+
+        AIRepo._bids_create_tried = True
+        sql_path = Path(__file__).resolve().parent.parent / "migrations" / "018_rm_bids.sql"
+        try:
+            await self.pool.execute(sql_path.read_text(encoding="utf-8"))
+            logger.info("Таблица rm_bids создана (миграция 018)")
+            return True
+        except Exception as e:  # noqa: BLE001
+            try:
+                if await self.pool.fetchval("SELECT to_regclass('rm_bids') IS NOT NULL"):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+            logger.warning(f"Таблица rm_bids не создана: {type(e).__name__}: {e}")
+            return False
+
+    async def replace_bids(self, env: str, xml_id: int, rows: Sequence[Dict[str, Any]]) -> int:
+        """Заменяет строки ``rm_bids`` одного XML (повторный разбор того же XML не дублирует строки).
+
+        Сбой не выбрасывается: заявки — дополнительные данные. Нет таблицы — создаётся (как ``rm_snapshots``).
+
+        Returns:
+            int: Записано строк.
+        """
+        if AIRepo._bids_off:
+            return 0
+        from datetime import date as _date
+
+        def day(v: Any) -> Any:
+            try:
+                return _date.fromisoformat(str(v)[:10]) if v else None
+            except ValueError:
+                return None
+
+        args = [(env, int(xml_id), r.get("card_id"), r.get("xml_tag") or "", day(r.get("protocol_at")),
+                 r.get("kind") or "bid", r.get("auction"), r.get("app_number"), r.get("price"), r.get("last_offer"),
+                 r.get("admitted"), r.get("rating"), r.get("reject"), r.get("participant_inn")) for r in rows]
+        try:
+            async with self.pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute("DELETE FROM rm_bids WHERE env = $1 AND xml_id = $2", env, int(xml_id))
+                    if args:
+                        await conn.executemany(
+                            "INSERT INTO rm_bids (env, xml_id, card_id, xml_tag, protocol_at, kind, auction, "
+                            "app_number, price, last_offer, admitted, rating, reject, participant_inn) VALUES "
+                            "($1, $2, $3, $4, $5, $6, $7, $8, $9::numeric, $10::numeric, $11, $12, $13, $14)", args)
+            return len(args)
+        except Exception as e:  # noqa: BLE001
+            if _undefined_table(e) and not AIRepo._bids_create_tried and await self._create_bids_table():
+                return await self.replace_bids(env, xml_id, rows)
+            if _undefined_table(e):
+                AIRepo._bids_off = True
+            logger.warning(f"Заявки XML {xml_id} не записаны: {type(e).__name__}: {e}")
+            return 0
+
+    async def bids_for_cards(self, env: str, card_ids: Sequence[int]) -> Dict[int, List[Dict[str, Any]]]:
+        """Строки ``rm_bids`` по закупкам: ``card_id → [строка]``; таблицы нет — пусто."""
+        ids = sorted({int(i) for i in card_ids if i is not None})
+        if not ids or AIRepo._bids_off:
+            return {}
+        try:
+            rows = await self.pool.fetch(
+                "SELECT xml_id, card_id, xml_tag, protocol_at, kind, auction, app_number, price, last_offer, "
+                "admitted, rating, reject, participant_inn FROM rm_bids WHERE env = $1 AND card_id = ANY($2::bigint[]) "
+                "ORDER BY card_id, protocol_at, xml_id, rating NULLS LAST, id", env, ids)
+        except Exception as e:  # noqa: BLE001
+            if not _undefined_table(e):
+                logger.warning(f"Заявки не прочитаны: {type(e).__name__}: {e}")
+            return {}
+        out: Dict[int, List[Dict[str, Any]]] = {}
+        for r in rows:
+            d = dict(r)
+            d["protocol_at"] = d["protocol_at"].isoformat() if d.get("protocol_at") else None
+            for k in ("price", "last_offer"):
+                d[k] = float(d[k]) if d.get(k) is not None else None
+            out.setdefault(int(d["card_id"]), []).append(d)
+        return out
+
     async def snapshots_between(self, env: str, kind: str, since: str, until: str,
                                 external_ids: Optional[Sequence[int]] = None) -> Dict[int, List[Dict[str, Any]]]:
         """Срезы объектов с датой состояния в ``[since, until]`` — только балл, зона и источник (08.12.2026).

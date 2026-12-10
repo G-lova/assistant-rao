@@ -256,6 +256,8 @@ NOT_IN_SCORE_REASONS = {
     "same_quote": "та же цитата уже учтена в более сильном риске другого кода",
     "fine_by_scale": "штраф поставщика указан фиксированной суммой в процентах от цены контракта (этапа), и ставка "
                      "соответствует диапазону цены по шкале Правил, утв. ПП РФ № 1042 (п. 3, для СМП и СОНО — п. 4)",
+    "collusion_calibration": "признак сговора по заявкам итогового протокола — на калибровке, в балл пока не входит "
+                             "(COLLUSION_IN_SCORE)",
 }
 
 
@@ -1192,7 +1194,8 @@ def build_contract_analysis(*, card: Dict[str, Any], files: Sequence[Dict[str, A
                             statuses: Dict[Tuple[int, str], int], previous_score: Optional[float] = None,
                             settings: Any = None, supplier_counts: Optional[Dict[str, int]] = None,
                             rnp: Sequence[Dict[str, Any]] = (),
-                            checks: Sequence[Dict[str, Any]] = (), on: Optional[date] = None) -> Dict[str, Any]:
+                            checks: Sequence[Dict[str, Any]] = (), on: Optional[date] = None,
+                            bids: Sequence[Dict[str, Any]] = ()) -> Dict[str, Any]:
     """Собирает ``ai_analysis`` закупки/контракта без модели (резюме добавляет анализатор).
 
     Args:
@@ -1208,6 +1211,8 @@ def build_contract_analysis(*, card: Dict[str, Any], files: Sequence[Dict[str, A
             списке проверки с нарушениями.
         previous_score: Прошлый балл.
         settings: Модуль ``configs.settings`` (пороги).
+        bids: Строки ``rm_bids`` закупки (заявки итогового протокола, уклонившийся) → блок ``collusion`` и BEH-005
+            «подставные предложения» (в балле — только при ``COLLUSION_IN_SCORE``), 10.12.2026.
         on: Дата оценки (анализ на дату, :mod:`risk_monitoring.as_of`): «сегодня» для исполнения и реестров, если
             даты контракта нет. ``None`` — сегодня, как в обычном анализе.
 
@@ -1241,8 +1246,16 @@ def build_contract_analysis(*, card: Dict[str, Any], files: Sequence[Dict[str, A
     from risk_monitoring import control_checks, purchase_profiles
 
     execution = purchase_profiles.execution_profile(dataset, on)
+    # признаки сговора по заявкам итогового протокола (collusion.py, 10.12.2026); на дату — протоколы до неё
+    from risk_monitoring import collusion
+
+    coll = collusion.purchase_signals(bids, p.get("nmck"), (p.get("supplier") or {}).get("inn"), settings, on)
+    cover = [collusion.cover_risk(coll["cover"], coll["bids"])] if coll.get("cover") else []
+    if cover and not getattr(settings, "COLLUSION_IN_SCORE", False):
+        _not_counted(dropped, cover[0], "collusion_calibration")
+        cover = []
     risks = passport.merge_risks(
-        rule_values_risks(values), f_risks, event_risks(xmls), registry_risks(matches), rnp_risks(rnp_found), dataset_risks(p),
+        cover, rule_values_risks(values), f_risks, event_risks(xmls), registry_risks(matches), rnp_risks(rnp_found), dataset_risks(p),
         favourite_risks(p, fav), purchase_profiles.execution_risks(execution, settings),
         control_checks.check_risks(checks, p.get("purchase_number"), (p.get("customer") or {}).get("inn"), settings),
         consistency_risks(cons), completeness_risks(comp, settings.COMPLETENESS_RISK), fz=fz)
@@ -1274,6 +1287,9 @@ def build_contract_analysis(*, card: Dict[str, Any], files: Sequence[Dict[str, A
                             "prescription": c["prescription"], "subjects": [x.get("name") for x in c["subjects"][:2]]}
                            for c in checks if p.get("purchase_number") and str(p["purchase_number"]) in c["purchases"]],
         "events": events,
+        # заявки итогового протокола и признаки сговора (без ИНН проигравших — их нет в открытом протоколе)
+        "collusion": ({**coll, "summary": collusion.summary_row(coll),
+                       "in_score": bool(getattr(settings, "COLLUSION_IN_SCORE", False))} if coll else None),
         "risks": risks,
         # строки рисков документов, которые сервис не учёл в балле, с причиной (05.11.2026)
         "not_in_score": not_in_score(dropped, risks),
@@ -1283,5 +1299,6 @@ def build_contract_analysis(*, card: Dict[str, Any], files: Sequence[Dict[str, A
         "rejected_codes": sorted(rejected),
         "input_hash": input_hash(p, [(r["rule_id"], r.get("level"), r.get("confidence")) for r in risks],
                                  [e.get("xml_id") for e in events], sorted(confirmed), RESULT_FORMAT,
-                                 *_dated_exclusions(values, p)),
+                                 *_dated_exclusions(values, p),
+                                 *([c] if (c := collusion.hash_part(coll)) else [])),
     }

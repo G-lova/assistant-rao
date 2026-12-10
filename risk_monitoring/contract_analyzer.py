@@ -12,7 +12,7 @@
 import asyncio
 import copy
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from configs.config import Config
 from configs.logger import get_logger
@@ -383,6 +383,7 @@ class ContractAnalyzer:
         self.history_origins = await history_origins(self.repo, self.env, ids)
         await self._load_peers()
         await self._load_checks()
+        await self._load_bids(ids)
         statuses: Dict[Tuple[int, str], int] = {}
         for s in data["statuses"]:
             try:
@@ -433,7 +434,8 @@ class ContractAnalyzer:
                                            previous_score=cp.num(card.get("prev_score")),
                                            supplier_counts=supplier_counts,
                                            rnp=getattr(self, "rnp_by_inn", {}).get(inn, []),
-                                           checks=getattr(self, "checks", []))
+                                           checks=getattr(self, "checks", []),
+                                           bids=(getattr(self, "bids", None) or {}).get(cid, []))
         h = built.pop("input_hash")
         from risk_monitoring import risk_decisions
 
@@ -522,6 +524,7 @@ class ContractAnalyzer:
         by = self._group(data)
         self.previous = await self._internal("contract", ids)   # текущий результат — для перепроверки правил
         await self._load_checks()
+        await self._load_bids(ids)
         # сравнение с похожими закупками (FIN-001) — как в текущей оценке (07.12.2026): без него последняя точка
         # истории расходилась с текущим баллом
         await self._load_peers()
@@ -623,7 +626,9 @@ class ContractAnalyzer:
                                                    # заказчика, как в текущей оценке (07.12.2026)
                                                    supplier_counts=counts,
                                                    rnp=rnp_by_inn.get(inn, []) if inn else [],
-                                                   checks=inp["checks"], on=d)
+                                                   checks=inp["checks"], on=d,
+                                                   # заявки — протоколы до даты (purchase_signals(on=d))
+                                                   bids=(getattr(self, "bids", None) or {}).get(cid, []))
                 built.pop("input_hash", None)
                 # FIN-001 по текущему набору похожих закупок; без протокола (нет снижения цены) риск не возникает
                 self._benchmark(built)
@@ -677,6 +682,17 @@ class ContractAnalyzer:
                                                     "removed_sections", "approximations")} for s in series]
         progress.note(f"история: дат {len(dates)}, срезов записано {written}")
         return res
+
+    async def _load_bids(self, ids: Sequence[int]) -> None:
+        """Заявки итоговых протоколов и уклонившиеся по закупкам (``rm_bids``, признаки сговора, 10.12.2026).
+
+        Внутренняя таблица; нет таблицы или хранилища — пусто, признаки не считаются."""
+        self.bids = {}
+        if self.repo is not None and hasattr(self.repo, "bids_for_cards"):
+            try:
+                self.bids = await self.repo.bids_for_cards(self.env, ids)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"Заявки не прочитаны: {type(e).__name__}: {e}")
 
     async def _load_checks(self) -> None:
         """Внеплановые проверки контрольных органов за ``CHECK_LOOKBACK_DAYS`` (``checks_recent.sql``) и проверки

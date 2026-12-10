@@ -696,6 +696,11 @@ class XmlEventAnalyzer:
                 previous = None
 
         facts = xml_events.extract_facts(tag, body)
+        # заявки итогового протокола и уклонившийся участник — в rm_bids (признаки сговора, 10.12.2026)
+        from risk_monitoring import collusion
+
+        bids = collusion.extract_bids(tag, body)
+        evaded = collusion.evasion_party(tag, facts)
         fz = risk_catalog.normalize_fz(row.get("fz")) or risk_catalog.normalize_fz(row.get("card_fz"))
         lite = body.get("_lite") or ((prev_body or {}).get("_lite") if prev_body else None)
         if lite:
@@ -730,7 +735,7 @@ class XmlEventAnalyzer:
             payload = xml_events.build_llm_payload(event, facts, changes, doc_changes, files)
             payload["law"] = f"{fz}-ФЗ" if fz else "закон не определён"
         return {"status": "prepared", "xml_id": xml_id, "row": row, "attempt": attempt, "previous": previous,
-                "xml_lite": lite,
+                "xml_lite": lite, "tag": tag, "bids": bids, "evaded_inn": evaded,
                 "facts": facts, "fz": fz, "changes": changes, "doc_changes": doc_changes, "files": files,
                 "all_files": all_files, "event": event, "link": link, "rules": rules,
                 "needs_llm": bool(needs_llm and self.event_analyzer), "llm_reason": reason, "payload": payload}
@@ -777,7 +782,31 @@ class XmlEventAnalyzer:
                 response["push_error"] = str(e)
         async with progress.step("сохранение результата во внутренней БД"):
             await self._save_internal(xml_id, ai, response["pushed"], response.get("push_error"))
+        await self._save_bids(ctx, ai)
         return response
+
+    async def _save_bids(self, ctx: Dict[str, Any], ai: Dict[str, Any]) -> Optional[int]:
+        """Заявки итогового протокола / уклонившийся участник — в ``rm_bids`` (10.12.2026). Сбой не мешает анализу.
+
+        Returns:
+            Optional[int]: Записано строк; ``None`` — XML не протокол и не уклонение или хранилища нет.
+        """
+        from risk_monitoring import collusion
+
+        if self.results_repo is None or not hasattr(self.results_repo, "replace_bids"):
+            return None
+        if not ctx.get("bids") and not ctx.get("evaded_inn"):
+            return None
+        row = ctx["row"]
+        card = row.get("risk_monitoring_contract_id") or (ctx.get("link") or {}).get("risk_monitoring_contract_id")
+        rows = collusion.bid_rows(self.env, ctx["xml_id"], card, ctx.get("tag") or "",
+                                  (ai.get("event") or {}).get("event_at") or row.get("exact_date"), ctx.get("bids"),
+                                  ctx.get("evaded_inn"))
+        try:
+            return await self.results_repo.replace_bids(self.env, ctx["xml_id"], rows)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"XML {ctx['xml_id']}: заявки не записаны: {type(e).__name__}: {e}")
+            return None
 
     async def _update_retention(self, ctx: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Срок хранения текстов файлов закупки по событию: закрытие сокращает, возобновление восстанавливает.
