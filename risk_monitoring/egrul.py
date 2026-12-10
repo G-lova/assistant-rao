@@ -36,6 +36,20 @@ class EgrulError(Exception):
         self.stop = stop
 
 
+def _message(status: int, text: str) -> str:
+    """Текст ошибки API: ``message`` из JSON (кириллица читаемая) с подсказкой для ``status: disabled``."""
+    import json
+
+    try:
+        body = json.loads(text)
+        msg = body.get("message") or text
+        if body.get("status") == "disabled":
+            msg += " (API выписок выключен во внешней системе: администратору — проверить токен API ЕГРЮЛ)"
+    except (ValueError, AttributeError):
+        msg = text
+    return f"HTTP {status}: {str(msg)[:500]}"
+
+
 class EgrulClient:
     """Клиент API выписок ЕГРЮЛ внешней системы (адрес и токен — как у API анализа ИИ окружения)."""
 
@@ -72,14 +86,16 @@ class EgrulClient:
         text = raw.decode("utf-8", "replace")
         if status in (200, 201):
             return json.loads(text)["data"]
-        stop = status == 429 or (status == 503 and "disabled" not in text)
-        raise EgrulError(f"HTTP {status}: {text[:500]}", status, stop=stop)
+        # 429 / 503 (CAPTCHA, лимит ФНС, API выключен — status: disabled) — дальше запрашивать бессмысленно
+        raise EgrulError(_message(status, text), status, stop=status in (429, 503))
 
     async def download_pdf(self, extract_id: int, sha256: Optional[str] = None) -> bytes:
         """PDF выписки; при известной контрольной сумме — сверка."""
         status, raw = await self._call("GET", f"{self.base}/egrul/extracts/{int(extract_id)}/pdf")
-        if status != 200:
-            raise EgrulError(f"PDF выписки {extract_id}: HTTP {status}", status)
+        if status != 200 or not raw.startswith(b"%PDF"):
+            # вместо PDF — JSON ошибки (10.12.2026: {"status":"disabled"} при ненастроенном токене API)
+            raise EgrulError(f"PDF выписки {extract_id}: " + _message(status, raw.decode("utf-8", "replace")),
+                             status, stop=status in (429, 503))
         if sha256 and hashlib.sha256(raw).hexdigest() != sha256:
             raise EgrulError(f"PDF выписки {extract_id}: контрольная сумма не совпала")
         return raw
