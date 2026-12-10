@@ -107,52 +107,104 @@ class EgrulClient:
 
 # ------------------------------------------------------------------ разбор текста выписки
 
-# Заголовки разделов выписки ФНС (по началу строки, без учёта регистра)
+# Заголовки разделов выписки ФНС (по началу строки без номера, без учёта регистра). Порядок важен: первое совпадение.
+# Раскладка проверена на выписках с egrul.nalog.ru (10.12.2026): заголовки — строки без номера по центру или у левого
+# края, перенос заголовка — следующая строка без номера; после «Сведения о записях …» идёт только история записей.
 SECTIONS = [
-    ("name", r"^наименование$"),
-    ("address", r"^(место нахождения|адрес)"),
-    ("registration", r"^сведения о регистрации"),
+    ("records", r"^сведения о записях, внесенных"),
+    ("skip", r"^адрес электронной почты"),
+    ("address", r"^место нахождения и адрес"),
+    ("registration", r"^сведения о регистрации(\s+юридического.*)?$"),
     ("status", r"^сведения о состоянии"),
     ("termination", r"^сведения о прекращении"),
     ("director", r"^сведения о лице, имеющем право без доверенности"),
     ("founders", r"^сведения об (участниках|учредителях)"),
+    ("founder_share", r"^сведения о доле"),
+    ("founder_extra", r"^сведения (об органе|о залоге|о лице, осуществляющем управление|о номинальн|о доверительн)"),
     ("okved_main", r"^сведения об основном виде деятельности"),
     ("okved_extra", r"^сведения о дополнительных видах деятельности"),
-    ("other", r"^сведения (о|об) "),
+    ("other", r"^(сведения|наименование$)"),
 ]
-ROW_RE = re.compile(r"^\s*(\d{1,4})\s{1,}(\S.*?)\s{2,}(\S.*)$")      # «N  Показатель   Значение»
+ROW_RE = re.compile(r"^(\s*)(\d{1,4})\s+(\S.*)$")       # строка показателя: «  N   Показатель   Значение»
+SEG_RE = re.compile(r"\S+(?: \S+)*")                      # части строки, разделённые 2+ пробелами
+FOOTER_RE = re.compile(r"^\s*(Выписка из ЕГРЮЛ\s*$|\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}\s+ОГРН|Страница \d+ из)")
 INN_RE = re.compile(r"\b(\d{10}|\d{12})\b")
+FIO_LABELS = {"фамилия", "имя", "отчество"}
+# публичный учредитель: государство, субъект, муниципалитет и органы власти от их имени — общий у многих
+# госучреждений, поэтому связью не считается
+PUBLIC_RE = re.compile(r"российская федерация|субъект российской|муниципальн|область|край|республика|"
+                       r"автономн|город федерального|^федеральн\w* (служба|агентство)|^министерство|^департамент|"
+                       r"^комитет|^администрация|^управление|^правительство", re.I)
 
 
-def _section(line: str) -> Optional[str]:
-    """Раздел по строке-заголовку (строка без номера, начинается со «Сведения …» и т. п.)."""
-    s = line.strip().lower()
-    if not s or ROW_RE.match(line):
+def _section(text: str, current: str) -> Optional[str]:
+    """Раздел по строке-заголовку; ``None`` — не заголовок. После «Сведения о записях» заголовки не меняют раздел."""
+    if current == "records":
         return None
+    s = text.strip().lower()
     for key, pat in SECTIONS:
         if re.match(pat, s):
+            if key == "founder_share":
+                return "founders" if current in ("founders", "founder_extra") else "other"
+            if key == "founder_extra" and current not in ("founders", "founder_extra"):
+                return "other"
             return key
     return None
 
 
+def _segments(line: str) -> List[Tuple[int, str]]:
+    return [(m.start(), m.group(0)) for m in SEG_RE.finditer(line)]
+
+
 def rows(text: str) -> List[Tuple[str, str, str]]:
-    """Строки выписки: ``(раздел, показатель, значение)``; перенос значения на следующую строку склеивается."""
+    """Строки выписки: ``(раздел, показатель, значение)``.
+
+    Раскладка ``pdftotext -layout``: номер, показатель (левая колонка), значение (правая колонка). Перенос показателя
+    и значения — строки без номера; ФИО — три строки «Фамилия / Имя / Отчество» под одним номером (каждая — своя
+    строка результата). Колонтитулы страниц, номера пунктов списка и переносы заголовков пропускаются. Начало
+    нового лица у учредителей — строка ``(раздел, "#", "")``.
+    """
     out: List[Tuple[str, str, str]] = []
-    sec = "head"
+    sec, header_open, vcol = "head", False, 10 ** 6
     for line in text.splitlines():
-        if not line.strip():
+        if not line.strip() or FOOTER_RE.match(line):
             continue
-        new = _section(line)
-        if new:
-            sec = new
+        stripped = line.strip()
+        if re.fullmatch(r"\d{1,3}", stripped):            # номер пункта списка (учредитель, филиал, ОКВЭД)
+            if sec in ("founders", "founder_extra"):
+                sec = "founders"
+                out.append((sec, "#", ""))
+            header_open = False
             continue
         m = ROW_RE.match(line)
-        if m:
-            out.append((sec, m.group(2).strip(), m.group(3).strip()))
-        elif out and out[-1][0] == sec and len(line) - len(line.lstrip()) >= 20:
-            # перенос: продолжение значения в правой колонке
-            s, k, v = out[-1]
-            out[-1] = (s, k, f"{v} {line.strip()}")
+        if m and not re.fullmatch(r"\d{1,4}", m.group(3).strip()):
+            off = m.start(3)                               # части после номера (номер и показатель — через 1 пробел)
+            segs = [(c + off, x) for c, x in _segments(m.group(3))]
+            label_seg = segs[0]
+            value = segs[1:]
+            vcol = value[0][0] if value else vcol
+            out.append((sec, label_seg[1], " ".join(v for _, v in value)))
+            header_open = False
+            continue
+        new = _section(stripped, sec)
+        if new:
+            sec, header_open = new, True
+            continue
+        if header_open:                                    # перенос заголовка («лица», «лица до 1 июля 2002 года»)
+            continue
+        if not out or out[-1][0] != sec:
+            continue
+        segs = _segments(line)
+        s_, k, v = out[-1]
+        if segs[0][0] >= vcol - 3:                         # перенос значения
+            out[-1] = (s_, k, f"{v} {' '.join(x for _, x in segs)}".strip())
+            continue
+        left = segs[0][1]
+        right = " ".join(x for c, x in segs[1:] if c >= vcol - 3)
+        if left.lower() in FIO_LABELS and k.lower() in FIO_LABELS:
+            out.append((sec, left, right))                 # «Имя  РОМАН» — новая строка того же пункта
+        else:
+            out[-1] = (s_, f"{k} {left}".strip(), f"{v} {right}".strip())
     return out
 
 
@@ -161,23 +213,26 @@ def _person(vals: Dict[str, str]) -> Optional[str]:
     return re.sub(r"\s+", " ", fio).upper() or None
 
 
-def _people(items: Sequence[Tuple[str, str]], starts: Iterable[str]) -> List[Dict[str, str]]:
-    """Список лиц раздела: новое лицо начинается с показателя из ``starts`` (фамилия, полное наименование), если у
-    текущего уже есть любой из них (физлицо после юрлица и наоборот тоже разделяются)."""
-    starts = set(starts)
+def _people(items: Sequence[Tuple[str, str]]) -> List[Dict[str, str]]:
+    """Лица раздела. Новое лицо — строка «ГРН и дата внесения в ЕГРЮЛ сведений о данном лице», «Участник /
+    учредитель» или номер пункта списка (``#``) после уже собранных сведений."""
     people: List[Dict[str, str]] = []
     cur: Dict[str, str] = {}
     for k, v in items:
-        key = k.lower()
-        if key.startswith("грн"):
-            continue
-        if key in starts and any(s in cur for s in starts):
+        key = re.sub(r"\s+", " ", k.lower()).strip()
+        starts = key == "#" or key.startswith("грн и дата внесения в егрюл сведений о") \
+            or key.startswith("участник / учредитель")
+        if starts and any(x in cur for x in ("фамилия", "полное наименование", "инн", "участник / учредитель")):
             people.append(cur)
             cur = {}
+        if key == "#" or key.startswith("грн"):
+            continue
+        if key.startswith("участник / учредитель"):
+            key = "участник / учредитель"
         cur.setdefault(key, v)
     if cur:
         people.append(cur)
-    return people
+    return [p for p in people if p]
 
 
 def norm_address(addr: Optional[str]) -> Optional[str]:
@@ -213,34 +268,42 @@ def parse_extract(text: str, source_data: Optional[Dict[str, Any]] = None) -> Di
     prof: Dict[str, Any] = {"parsed": bool(rs)}
 
     # адрес: строка «Адрес юридического лица» или части нового формата (субъект, город, улица, дом …)
-    addr_parts = [v for k, v in by.get("address", []) if not k.lower().startswith(("грн", "сведения о недостов"))
+    addr_parts = [v for k, v in by.get("address", []) if k.lower().startswith(("адрес", "место нахождения",
+                                                                                "субъект", "муниципальн",
+                                                                                "городское", "населенный",
+                                                                                "элемент", "здание", "помещение",
+                                                                                "город", "улица", "дом"))
                   and "недостоверн" not in v.lower()]
     prof["address"] = ", ".join(addr_parts) or None
     prof["address_key"] = norm_address(prof["address"])
 
-    d = (_people(by.get("director", []), ("фамилия",)) or [{}])[0]
+    d = (_people(by.get("director", [])) or [{}])[0]
     fio = _person(d)
     position = d.get("должность")
     if not fio and sd.get("g"):            # «ГЕНЕРАЛЬНЫЙ ДИРЕКТОР: Иванов Игорь Владимирович»
         pos, _, name = str(sd["g"]).partition(":")
         fio, position = (name.strip().upper() or None), (pos.strip() or None)
-    prof["director"] = {"fio": fio, "inn": (INN_RE.search(d.get("инн", "")) or [None])[0] if d else None,
-                        "position": position} if fio else None
+    inn_m = INN_RE.search(d.get("инн", "")) if d else None
+    prof["director"] = {"fio": fio, "inn": inn_m.group(1) if inn_m else None, "position": position} if fio else None
 
     founders = []
-    for p in _people(by.get("founders", []), ("фамилия", "полное наименование")):
-        name = _person(p) or p.get("полное наименование")
+    for p in _people(by.get("founders", [])):
+        public = p.get("участник / учредитель")             # «Российская Федерация», субъект РФ, муниципалитет
+        name = _person(p) or p.get("полное наименование") or public
         inn = INN_RE.search(p.get("инн", ""))
-        share = re.search(r"[\d.,]+", p.get("размер доли (в процентах)", "") or "")
+        share = re.search(r"[\d]+(?:[.,]\d+)?", p.get("размер доли (в процентах)", "") or "")
         if name or inn:
             founders.append({"name": name, "inn": inn.group(1) if inn else None,
-                             "share_pct": float(share.group(0).replace(",", ".")) if share else None})
+                             "share_pct": float(share.group(0).replace(",", ".")) if share else None,
+                             "public": bool(PUBLIC_RE.search(public or "") or PUBLIC_RE.search(name or ""))})
     prof["founders"] = founders
 
     okved = next((v for k, v in by.get("okved_main", []) if "код" in k.lower()), None)
     prof["okved_main"] = okved
 
-    reg = sd.get("r") or next((v for k, v in by.get("registration", []) if "дата" in k.lower()), None)
+    reg_rows = {k.lower(): v for k, v in by.get("registration", [])}
+    reg = next((v for k, v in reg_rows.items() if k.startswith("дата регистрации")), None) \
+        or reg_rows.get("дата присвоения огрн") or sd.get("r")
     m = re.search(r"(\d{2})\.(\d{2})\.(\d{4})", str(reg or ""))
     prof["reg_date"] = f"{m.group(3)}-{m.group(2)}-{m.group(1)}" if m else None
 
@@ -256,7 +319,8 @@ def parse_extract(text: str, source_data: Optional[Dict[str, Any]] = None) -> Di
 
     unreliable = []
     for s, k, v in rs:
-        if "недостоверн" in f"{k} {v}".lower():
+        # только действующие сведения (адрес, руководитель, учредители), не история записей
+        if s in ("address", "director", "founders", "status") and "недостоверн" in f"{k} {v}".lower():
             what = {"address": "адрес", "director": "руководитель", "founders": "учредитель"}.get(s, s)
             if what not in unreliable:
                 unreliable.append(what)
@@ -304,7 +368,9 @@ def flags(prof: Dict[str, Any], on: Optional[date] = None, young_months: int = 1
 
 def _keys(prof: Dict[str, Any]) -> Dict[str, set]:
     """Признаки для сравнения: учредители (ИНН или ФИО), руководитель (ИНН или ФИО), адрес."""
-    founders = {f["inn"] or f["name"] for f in prof.get("founders") or [] if f.get("inn") or f.get("name")}
+    # публичные учредители (РФ, субъект, муниципалитет) у госучреждений общие — это не связь
+    founders = {f["inn"] or f["name"] for f in prof.get("founders") or []
+                if (f.get("inn") or f.get("name")) and not f.get("public")}
     d = prof.get("director") or {}
     people = {x for x in (d.get("inn"), d.get("fio")) if x}
     return {"founder": founders, "director": people, "address": {prof["address_key"]} if prof.get("address_key")
