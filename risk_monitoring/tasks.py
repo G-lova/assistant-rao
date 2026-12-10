@@ -1829,7 +1829,8 @@ async def egrul_check(environment: str, inns: Optional[List[str]] = None, force:
         limit: Не больше выписок (по умолчанию ``EGRUL_MAX_PER_RUN``).
 
     Returns:
-        Dict[str, Any]: ``candidates``, ``requested``, ``fresh`` (пропущено: выписка свежая), ``not_found``,
+        Dict[str, Any]: ``candidates``, ``requested`` (новых запросов в ФНС), ``reused`` (взята уже сохранённая во
+        внешней системе выписка), ``fresh`` (пропущено: разбор свежий), ``not_found``,
         ``errors``, ``stopped`` (ФНС ограничила запросы — прогон прерван), ``inns`` (запрошенные).
     """
     import asyncio as _asyncio
@@ -1861,6 +1862,15 @@ async def egrul_check(environment: str, inns: Optional[List[str]] = None, force:
         stored = await repo.egrul_rows(env, [i for i, _ in todo])
         client = egrul.EgrulClient(mgr, env, timeout=float(settings.EGRUL_TIMEOUT_SEC))
         api = RiskMonitoringAPI(mgr, env)
+        # выписки, уже сохранённые во внешней системе (в т. ч. запрошенные через сайт): последняя по ИНН не старше
+        # EGRUL_REFRESH_DAYS берётся вместо нового запроса в ФНС
+        existing: Dict[str, Dict[str, Any]] = {}
+        if not force and todo:
+            try:
+                existing = await _egrul_existing(mgr, env, [i for i, _ in todo], int(settings.EGRUL_REFRESH_DAYS))
+            except Exception as e:  # noqa: BLE001 — без этого запроса просто запросим в ФНС
+                logger.warning(f"ЕГРЮЛ: сохранённые выписки не прочитаны: {type(e).__name__}: {e}")
+        out["reused"] = 0
         cap = int(limit or settings.EGRUL_MAX_PER_RUN)
         for inn, why in todo:
             if out["requested"] >= cap:
@@ -1868,10 +1878,16 @@ async def egrul_check(environment: str, inns: Optional[List[str]] = None, force:
             if not force and not egrul.is_due(stored.get(inn), int(settings.EGRUL_REFRESH_DAYS)):
                 out["fresh"] += 1
                 continue
-            out["requested"] += 1
-            out["inns"].append(inn)
+            data = existing.get(inn)
+            asked = data is None                 # запрос в ФНС (после него — пауза)
+            if asked:
+                out["requested"] += 1
+                out["inns"].append(inn)
+            else:
+                out["reused"] += 1
             try:
-                data = await client.request_extract(inn)
+                if data is None:
+                    data = await client.request_extract(inn)
                 doc = data.get("document") or {}
                 text = ""
                 try:
@@ -1901,8 +1917,38 @@ async def egrul_check(environment: str, inns: Optional[List[str]] = None, force:
             except Exception as e:  # noqa: BLE001
                 out["errors"] += 1
                 logger.warning(f"ЕГРЮЛ {inn}: {type(e).__name__}: {e}")
-            await _asyncio.sleep(float(settings.EGRUL_PAUSE_SEC))
+            if asked:
+                await _asyncio.sleep(float(settings.EGRUL_PAUSE_SEC))
         await repo.save_rm_result(env, EGRUL_RUN_KIND, 0, {**out, "finished_at": _now_iso()}, False)
+    return out
+
+
+async def _egrul_existing(mgr: Any, env: str, inns: List[str], days: int) -> Dict[str, Dict[str, Any]]:
+    """Последняя выписка по каждому ИНН из ``egrul_extracts`` внешней БД не старше ``days`` дней — в виде ``data``
+    ответа API (``id``, ``name``, ``source_data``, ``document.sha256``)."""
+    import json as _json
+    from datetime import date as _date, timedelta as _td
+
+    from configs.config import Config
+    from configs.data_fetcher import DataFetcher
+    from risk_monitoring import rm_sql
+
+    db = Config().get_database_config(env)
+    fetcher = DataFetcher(db.url, db.headers, mgr)
+    since = (_date.today() - _td(days=days)).isoformat()
+    out: Dict[str, Dict[str, Any]] = {}
+    for r in await rm_sql.fetch_rows(fetcher, "egrul_extracts_by_inn.sql", head=[since], inns=inns):
+        inn = str(r.get("inn") or "")
+        if inn in out:          # строки отсортированы: первая по ИНН — самая свежая
+            continue
+        sd = r.get("source_data")
+        if isinstance(sd, str):
+            try:
+                sd = _json.loads(sd)
+            except ValueError:
+                sd = None
+        out[inn] = {"id": int(r["id"]), "name": r.get("name"), "source_data": sd or {},
+                    "document": {"sha256": r.get("sha256")}}
     return out
 
 
