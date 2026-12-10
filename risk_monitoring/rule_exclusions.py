@@ -57,6 +57,25 @@ def load_config(path: str = CONFIG_PATH) -> Dict[str, Any]:
         return json.load(f)
 
 
+def active(exc: Dict[str, Any], on: Optional[str] = None) -> bool:
+    """Исключение действует на дату (``valid_from`` / ``valid_to``, включительно; 10.12.2026): нормы с переходным
+    периодом или с датой вступления. Вне периода исключение модели не предлагается и в ответе не принимается.
+
+    Args:
+        exc: Исключение справочника.
+        on: Дата ``ГГГГ-ММ-ДД`` (по умолчанию — сегодня).
+    """
+    from datetime import date as _date
+
+    on = on or _date.today().isoformat()
+    return (not exc.get("valid_from") or exc["valid_from"] <= on) and (not exc.get("valid_to") or on <= exc["valid_to"])
+
+
+def exclusions(cfg: Dict[str, Any], key: str, on: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Действующие исключения показателя."""
+    return [e for e in cfg["indicators"][key]["exclusions"] if active(e, on)]
+
+
 def _fired(v: Any) -> bool:
     """Показатель сработал: 1, «1», True."""
     if v is True:
@@ -72,7 +91,8 @@ def fired_with_exclusions(values: Optional[Dict[str, Any]], cfg: Optional[Dict[s
     """Сработавшие показатели, у которых в справочнике есть исключения (без показателей «на проверке»)."""
     cfg = cfg or load_config()
     bad = set(suspect or ())
-    return [k for k, v in (values or {}).items() if k in cfg["indicators"] and k not in bad and _fired(v)]
+    return [k for k, v in (values or {}).items()
+            if k in cfg["indicators"] and k not in bad and _fired(v) and exclusions(cfg, k)]
 
 
 def fragments(texts: Dict[int, str], names: Dict[int, str], keywords: Sequence[str], max_chars: int) -> List[Dict[str, Any]]:
@@ -110,7 +130,7 @@ def build_prompt(keys: Sequence[str], frags: Sequence[Dict[str, Any]], cfg: Dict
     lines = ["Сработавшие показатели и возможные исключения:"]
     for k in keys:
         lines.append(f"- {k} ({titles.get(k, '')}):")
-        for e in cfg["indicators"][k]["exclusions"]:
+        for e in exclusions(cfg, k):
             lines.append(f"  * {e['id']} — {e['title']} ({e['norm']}). Вопрос: {e['question']}")
     lines.append("\nФрагменты документов закупки:")
     for f in frags:
@@ -141,7 +161,7 @@ def verify(checks: Sequence[Dict[str, Any]], keys: Sequence[str], texts: Dict[in
         status = c.get("status") if c.get("status") in STATUSES else "unclear"
         check = {"status": status, "reason": str(c.get("reason") or "")[:500], "version": cfg.get("version")}
         if status == "excluded":
-            ids = {e["id"]: e for e in cfg["indicators"][key]["exclusions"]}
+            ids = {e["id"]: e for e in exclusions(cfg, key)}
             exc = ids.get(c.get("exclusion_id")) or (next(iter(ids.values())) if len(ids) == 1 else None)
             quote, fid = c.get("quote"), c.get("file_id")
             pool = [(int(fid), texts[int(fid)])] if fid is not None and int(fid) in texts else list(texts.items())
@@ -198,6 +218,8 @@ def data_checks(values: Optional[Dict[str, Any]], passport: Optional[Dict[str, A
         if not _fired((values or {}).get(key)):
             continue
         for exc in rules:
+            if not active(exc):
+                continue
             by_code = bool(code and exc.get("method_code_re") and re.search(exc["method_code_re"], code, re.I))
             by_name = bool(name and exc.get("method_re") and re.search(exc["method_re"], name, re.I))
             if not (by_code or by_name):
