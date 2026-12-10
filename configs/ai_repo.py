@@ -668,7 +668,12 @@ class AIRepo:
                 "admitted, rating, reject, participant_inn FROM rm_bids WHERE env = $1 AND card_id = ANY($2::bigint[]) "
                 "ORDER BY card_id, protocol_at, xml_id, rating NULLS LAST, id", env, ids)
         except Exception as e:  # noqa: BLE001
-            if not _undefined_table(e):
+            if _undefined_table(e):
+                # таблицы ещё нет (догрузку не запускали): создаём один раз, чтобы чтение не падало при каждой
+                # пересборке закупок и не засоряло журнал PostgreSQL ошибкой «relation rm_bids does not exist»
+                if not AIRepo._bids_create_tried:
+                    await self._create_bids_table()
+            else:
                 logger.warning(f"Заявки не прочитаны: {type(e).__name__}: {e}")
             return {}
         out: Dict[int, List[Dict[str, Any]]] = {}
