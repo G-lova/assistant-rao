@@ -22,6 +22,8 @@
 * ``POST /risk-monitoring/decay/recalc`` — пересчёт затухания всех закупок вне расписания;
 * ``POST /risk-monitoring/bids/backfill`` — догрузка заявок прошлых итоговых протоколов во внутреннюю таблицу
   ``rm_bids`` (признаки сговора), ``GET /risk-monitoring/bids/backfill`` — ход догрузки;
+* ``POST /risk-monitoring/egrul/check`` — выписки ЕГРЮЛ по кандидатам (или по списку ИНН) и разбор,
+  ``GET /risk-monitoring/egrul`` — итог последнего прогона и сохранённые выписки;
 * ``POST /risk-monitoring/rules/recalc`` — разовая пересборка закупок, чьи правила портала расходятся с результатом;
 * ``POST /risk-monitoring/organisations/history`` — аналитика организаций на каждый день (ряд срезов);
 * ``GET /risk-monitoring/summary/range?since=&until=`` — сводка за произвольный период по срезам оценки;
@@ -958,6 +960,56 @@ async def bids_backfill_status(x_api_database: str = Header(default="dev", alias
     async with AIRepo() as repo:
         got = (await repo.get_rm_results(env, BIDS_RUN_KIND, [0])).get(0) or {}
     return got.get("ai_analysis") or {"status": "never"}
+
+
+class EgrulCheckRequest(BaseModel):
+    """Тело ``POST /egrul/check``: ИНН юрлиц (пусто — кандидаты из профилей организаций), ``force`` — запросить и
+    свежие выписки, ``limit`` — не больше выписок за прогон."""
+    inns: Optional[List[str]] = None
+    force: bool = False
+    limit: Optional[int] = None
+
+
+@router.post("/egrul/check", status_code=status.HTTP_202_ACCEPTED)
+async def egrul_check(req: EgrulCheckRequest = None,
+                      x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Выписки ЕГРЮЛ (10.12.2026): запрос в ФНС через API внешней системы, разбор PDF, связи участников.
+
+    Без ``inns`` проверяются кандидаты из профилей организаций: победители групп ротации, стороны пар «уклонился —
+    заключил», заказчики с «любимым поставщиком» и их крупнейший поставщик. Выписка по ИНН запрашивается не чаще
+    ``EGRUL_REFRESH_DAYS``. Работает только в окружениях ``EGRUL_ENVS``. Оценки не меняются; связи появятся в
+    профилях организаций после их пересчёта.
+
+    Returns:
+        dict: ``task_id`` фоновой задачи или ``status: disabled``.
+    """
+    from configs import settings
+    from risk_monitoring.tasks import rm_egrul_task
+
+    env = x_api_database.lower()
+    if env not in tuple(getattr(settings, "EGRUL_ENVS", ())):
+        return {"status": "disabled", "env": env, "detail": "ЕГРЮЛ не включён для окружения (EGRUL_ENVS)"}
+    req = req or EgrulCheckRequest()
+    task = rm_egrul_task.apply_async(args=[x_api_database, req.inns, req.force, req.limit], queue="risk_monitoring")
+    return {"status": "accepted", "task_id": task.id}
+
+
+@router.get("/egrul")
+async def egrul_status(inn: Optional[str] = None,
+                       x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Итог последнего прогона ЕГРЮЛ и сохранённые выписки (``inn`` — одна организация с профилем)."""
+    from configs.ai_repo import AIRepo
+    from risk_monitoring.tasks import EGRUL_RUN_KIND
+
+    env = x_api_database.lower()
+    async with AIRepo() as repo:
+        run = ((await repo.get_rm_results(env, EGRUL_RUN_KIND, [0])).get(0) or {}).get("ai_analysis")
+        rows = await repo.egrul_rows(env, [inn] if inn else None)
+    if inn:
+        r = rows.get(inn)
+        return {"run": run, "extract": {**r, "requested_at": str(r["requested_at"])} if r else None}
+    return {"run": run, "extracts": len(rows), "with_profile": sum(1 for r in rows.values() if r.get("profile")),
+            "with_error": sum(1 for r in rows.values() if r.get("error"))}
 
 
 class OrgHistoryRequest(BaseModel):

@@ -1,0 +1,169 @@
+"""Выписки ЕГРЮЛ (10.12.2026): разбор текста выписки, отметки, связи, кандидаты, связи в профиле организации.
+Данные вымышленные (ИНН, ФИО и адреса придуманы)."""
+import json
+import types
+import unittest
+from datetime import date, datetime, timedelta, timezone
+
+from configs import settings
+from risk_monitoring import egrul, org_profile
+
+# фрагмент выписки в раскладке pdftotext -layout: «N  Показатель   Значение», заголовки разделов без номера
+EXTRACT = """
+                         Наименование
+ 1   Полное наименование на русском языке         ОБЩЕСТВО С ОГРАНИЧЕННОЙ
+                                                  ОТВЕТСТВЕННОСТЬЮ "АЛЬФА"
+                Место нахождения и адрес юридического лица
+ 3   Место нахождения юридического лица           Г.МОСКВА
+ 4   Адрес юридического лица                      123456, Г.МОСКВА, УЛ. ЛЕСНАЯ, Д. 1,
+                                                  ПОМЕЩ. 5
+ 5   ГРН и дата внесения в ЕГРЮЛ записи           1027700000000 01.02.2020
+                Сведения о лице, имеющем право без доверенности действовать от имени юридического лица
+ 10  Фамилия                                      ПЕТРОВ
+ 11  Имя                                          ПЁТР
+ 12  Отчество                                     ПЕТРОВИЧ
+ 13  ИНН                                          770000000101
+ 14  Должность                                    ГЕНЕРАЛЬНЫЙ ДИРЕКТОР
+                Сведения об участниках / учредителях юридического лица
+ 20  Фамилия                                      СИДОРОВ
+ 21  Имя                                          СИДОР
+ 22  ИНН                                          770000000202
+ 23  Номинальная стоимость доли (в рублях)        5000
+ 24  Размер доли (в процентах)                    50
+ 30  Полное наименование                          ООО "БЕТА"
+ 31  ОГРН                                         1027700000001
+ 32  ИНН                                          7700000003
+ 33  Размер доли (в процентах)                    50
+                Сведения об основном виде деятельности
+ 40  Код и наименование вида деятельности         46.69 Торговля оптовая прочими машинами
+"""
+
+
+class ParseTest(unittest.TestCase):
+    def test_parse(self):
+        p = egrul.parse_extract(EXTRACT, {"r": "01.02.2020"})
+        self.assertTrue(p["parsed"])
+        self.assertEqual(p["director"], {"fio": "ПЕТРОВ ПЁТР ПЕТРОВИЧ", "inn": "770000000101",
+                                         "position": "ГЕНЕРАЛЬНЫЙ ДИРЕКТОР"})
+        self.assertEqual([f["inn"] for f in p["founders"]], ["770000000202", "7700000003"])
+        self.assertEqual(p["founders"][0]["share_pct"], 50.0)
+        self.assertEqual(p["founders"][1]["name"], 'ООО "БЕТА"')
+        self.assertIn("лесная", p["address_key"])
+        self.assertNotIn("5", p["address_key"].split()[-1:])      # помещение отброшено
+        self.assertTrue(p["okved_main"].startswith("46.69"))
+        self.assertEqual(p["reg_date"], "2020-02-01")
+        self.assertEqual(p["status"], "active")
+
+    def test_source_data_fallback(self):
+        """Без текста PDF — руководитель и дата регистрации из кратких реквизитов ФНС; прекращение — по ``e``."""
+        p = egrul.parse_extract("", {"g": "ГЕНЕРАЛЬНЫЙ ДИРЕКТОР: Иванов Иван Иванович", "r": "05.01.2026",
+                                     "e": "01.12.2026"})
+        self.assertFalse(p["parsed"])
+        self.assertEqual(p["director"]["fio"], "ИВАНОВ ИВАН ИВАНОВИЧ")
+        self.assertEqual(p["status"], "terminated")
+        fl = egrul.flags(p, on=date(2026, 12, 10))
+        self.assertIn("зарегистрирована 11 мес. назад", fl)
+        self.assertIn("деятельность прекращена", fl)
+
+    def test_unreliable(self):
+        text = EXTRACT.replace(" 5   ГРН и дата внесения в ЕГРЮЛ записи           1027700000000 01.02.2020",
+                               " 5   Сведения о недостоверности                    Сведения недостоверны")
+        self.assertEqual(egrul.parse_extract(text)["unreliable"], ["адрес"])
+
+
+def _prof(founders=(), director=None, address=None):
+    return {"founders": [{"name": n, "inn": i, "share_pct": None} for n, i in founders],
+            "director": {"fio": director, "inn": None, "position": None} if director else None,
+            "address_key": egrul.norm_address(address)}
+
+
+class LinksTest(unittest.TestCase):
+    def test_links(self):
+        profiles = {"7700000001": _prof([("СИДОРОВ", "770000000202")], "ПЕТРОВ П П", "Москва, ул. Лесная, 1, оф. 3"),
+                    "7700000002": _prof([("СИДОРОВ", "770000000202")], "ИВАНОВ И И", "Москва, ул. Лесная, 1, оф. 7"),
+                    "7700000003": _prof([], "ПЕТРОВ П П", "Тверь")}
+        found = egrul.links(["7700000001", "7700000002", "7700000003", "7700000009"], profiles)
+        kinds = {tuple(f["inns"]): {x["kind"] for x in f["links"]} for f in found}
+        self.assertEqual(kinds[("7700000001", "7700000002")], {"common_founder", "common_address"})
+        self.assertEqual(kinds[("7700000001", "7700000003")], {"common_director"})
+        self.assertNotIn(("7700000002", "7700000003"), kinds)
+        self.assertTrue(egrul.strong(found))
+        only_addr = egrul.links(["a", "b"], {"a": _prof(address="Тверь, Пушкина 1"),
+                                             "b": _prof(address="Тверь, Пушкина 1")})
+        self.assertFalse(egrul.strong(only_addr))
+
+    def test_is_founder(self):
+        found = egrul.link({**_prof([("ООО Б", "7700000002")]), "inn": "7700000001"},
+                           {**_prof(), "inn": "7700000002"})
+        self.assertEqual(found, [{"kind": "is_founder", "value": "7700000002"}])
+
+    def test_is_due(self):
+        now = datetime(2026, 12, 10, tzinfo=timezone.utc)
+        self.assertTrue(egrul.is_due(None, 90, now))
+        self.assertFalse(egrul.is_due({"requested_at": now - timedelta(days=10)}, 90, now))
+        self.assertTrue(egrul.is_due({"requested_at": now - timedelta(days=91)}, 90, now))
+
+
+class CandidatesTest(unittest.TestCase):
+    def test_order_and_filter(self):
+        orgs = [
+            {"organisation": {"inn": "7700000010"},
+             "customer": {"risks": [{"rule_id": "BEH-006"}], "top_suppliers": [{"inn": "7700000005"}],
+                          "collusion": {"rotation": [{"winners": [{"inn": "7700000001"}, {"inn": "770000000101"}]}]}}},
+            {"organisation": {"inn": "7700000002"},
+             "supplier": {"collusion": {"evasion_pairs": [{"evaded_inn": "7700000003"}]}}},
+        ]
+        got = [i for i, _ in egrul.candidates(orgs)]
+        # ИП (12 цифр) не запрашиваются; ротация → пары → заказчик и поставщик
+        self.assertEqual(got, ["7700000001", "7700000002", "7700000003", "7700000010", "7700000005"])
+
+
+S = types.SimpleNamespace(**{k: getattr(settings, k) for k in dir(settings) if k.isupper()})
+
+
+def _c(i, inn, day):
+    return {"id": i, "number": str(i), "supplier_inn": inn, "supplier_name": f"П{inn[-1]}", "okpd2_code": "26.20",
+            "date_public": day, "win_discount_pct": 1.0, "method_code": "EAB20", "method": "Электронный аукцион",
+            "collusion": None, "mod_reason_code": None, "customer_inn": "7700000010", "price": 100}
+
+
+class OrgLinksTest(unittest.TestCase):
+    def test_rotation_linked(self):
+        """Победители ротации с общим учредителем → NET-004 «связанные победители» (на калибровке — в signals)."""
+        inns = ["7700000001", "7700000002", "7700000003"] * 2
+        rows = [_c(i, inn, f"2026-0{i + 1}-01") for i, inn in enumerate(inns)]
+        profiles = {"7700000001": _prof([("СИДОРОВ", "770000000202")]),
+                    "7700000002": _prof([("СИДОРОВ", "770000000202")])}
+        out = org_profile._collusion("customer", rows, S, profiles, "7700000010")
+        codes = [r["rule_id"] for r in out["block"]["signals"]]
+        self.assertEqual(codes, ["BEH-005", "NET-004"])
+        self.assertEqual(out["block"]["rotation"][0]["links"][0]["inns"], ["7700000001", "7700000002"])
+        self.assertEqual(out["risks"], [])
+
+    def test_customer_supplier(self):
+        """Руководитель заказчика — учредитель поставщика → NET-001."""
+        profiles = {"7700000010": _prof([], "ПЕТРОВ П П"), "7700000005": _prof([("ПЕТРОВ П П", None)])}
+        out = org_profile._collusion("customer", [], S, profiles, "7700000010",
+                                     [{"inn": "7700000005", "name": "ООО Пять"}])
+        self.assertEqual([r["rule_id"] for r in out["block"]["signals"]], ["NET-001"])
+        self.assertIn("ООО Пять", out["block"]["signals"][0]["description"])
+
+    def test_supplier_pair_and_flags(self):
+        ev = {"admitted": 2, "drop_pct": 5, "cover": False, "evaded_inn": "7700000009"}
+        rows = [{**_c(i, "7700000001", "2026-01-01"), "collusion": json.dumps(ev)} for i in range(2)]
+        profiles = {"7700000001": {**_prof([], "ПЕТРОВ П П"), "reg_date": "2026-06-01", "status": "active",
+                                   "unreliable": []},
+                    "7700000009": _prof([("ПЕТРОВ П П", None)])}
+        out = org_profile._collusion("supplier", rows, S, profiles, "7700000001")
+        risk = out["block"]["signals"][0]
+        self.assertEqual(risk["rule_id"], "NET-003")
+        self.assertIn("связаны", risk["description"])
+        self.assertTrue(any(f.startswith("зарегистрирована") for f in out["block"]["egrul_flags"]))
+
+    def test_without_egrul_unchanged(self):
+        out = org_profile._collusion("supplier", [], S)
+        self.assertNotIn("egrul_flags", out["block"])
+
+
+if __name__ == "__main__":
+    unittest.main()

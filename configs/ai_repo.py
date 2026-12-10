@@ -595,6 +595,71 @@ class AIRepo:
             return {}
         return {int(r["external_id"]): _load(r["data"]) for r in rows}
 
+    # --- выписки ЕГРЮЛ (rm_egrul, миграция 019; связанность участников, 10.12.2026) ---
+    _egrul_create_tried = False
+
+    async def _create_egrul_table(self) -> bool:
+        """Создаёт ``rm_egrul`` текстом миграции 019 (``IF NOT EXISTS``); одна попытка на процесс."""
+        from pathlib import Path
+
+        AIRepo._egrul_create_tried = True
+        sql_path = Path(__file__).resolve().parent.parent / "migrations" / "019_rm_egrul.sql"
+        try:
+            await self.pool.execute(sql_path.read_text(encoding="utf-8"))
+            logger.info("Таблица rm_egrul создана (миграция 019)")
+            return True
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"Таблица rm_egrul не создана: {type(e).__name__}: {e}")
+            return False
+
+    async def save_egrul(self, env: str, inn: str, extract_id: Optional[int], sha256: Optional[str],
+                         name: Optional[str], profile: Optional[Dict[str, Any]], error: Optional[str]) -> None:
+        """Записывает (заменяет) выписку ЕГРЮЛ по ИНН; при ошибке запроса прежний профиль сохраняется."""
+        sql = ("INSERT INTO rm_egrul (env, inn, extract_id, sha256, name, profile, error, requested_at) "
+               "VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, NOW()) ON CONFLICT (env, inn) DO UPDATE SET "
+               "extract_id = COALESCE(EXCLUDED.extract_id, rm_egrul.extract_id), "
+               "sha256 = COALESCE(EXCLUDED.sha256, rm_egrul.sha256), name = COALESCE(EXCLUDED.name, rm_egrul.name), "
+               "profile = COALESCE(EXCLUDED.profile, rm_egrul.profile), error = EXCLUDED.error, "
+               "requested_at = EXCLUDED.requested_at")
+        args = (env, inn, extract_id, sha256, name, json.dumps(profile, ensure_ascii=False) if profile else None,
+                error)
+        try:
+            await self.pool.execute(sql, *args)
+        except Exception as e:  # noqa: BLE001
+            if _undefined_table(e) and not AIRepo._egrul_create_tried and await self._create_egrul_table():
+                await self.pool.execute(sql, *args)
+                return
+            raise
+
+    async def egrul_rows(self, env: str, inns: Optional[Sequence[str]] = None) -> Dict[str, Dict[str, Any]]:
+        """Выписки ЕГРЮЛ: ``inn → {extract_id, name, profile, error, requested_at}``; все или по ``inns``.
+
+        Таблицы нет — пусто (и она создаётся, чтобы чтение не засоряло журнал PostgreSQL)."""
+        try:
+            if inns is None:
+                rows = await self.pool.fetch("SELECT * FROM rm_egrul WHERE env = $1", env)
+            else:
+                rows = await self.pool.fetch("SELECT * FROM rm_egrul WHERE env = $1 AND inn = ANY($2::text[])", env,
+                                             sorted({str(i) for i in inns}))
+        except Exception as e:  # noqa: BLE001
+            if _undefined_table(e):
+                if not AIRepo._egrul_create_tried:
+                    await self._create_egrul_table()
+            else:
+                logger.warning(f"Выписки ЕГРЮЛ не прочитаны: {type(e).__name__}: {e}")
+            return {}
+        out = {}
+        for r in rows:
+            d = dict(r)
+            if isinstance(d.get("profile"), str):
+                d["profile"] = json.loads(d["profile"])
+            out[d["inn"]] = d
+        return out
+
+    async def egrul_profiles(self, env: str) -> Dict[str, Dict[str, Any]]:
+        """Профили всех разобранных выписок окружения: ``inn → профиль`` (для связей в профиле организации)."""
+        return {inn: r["profile"] for inn, r in (await self.egrul_rows(env)).items() if r.get("profile")}
+
     # --- заявки итоговых протоколов и уклонившиеся (rm_bids, миграция 018; признаки сговора, 10.12.2026) ---
     _bids_create_tried = False
     _bids_off = False

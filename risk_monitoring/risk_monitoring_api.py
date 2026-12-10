@@ -20,6 +20,8 @@ ALLOWED_TABLES = {
     # ТЗ 09.10.2026, п. 3: профиль организации (секции customer / supplier) и сводка ежедневного прогона
     "risk_monitoring_organisations",
     "risk_monitoring_daily_runs",
+    # выписки ЕГРЮЛ (API внешней системы, 10.12.2026): разбор выписки сервисом
+    "egrul_extracts",
 }
 
 

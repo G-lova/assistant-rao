@@ -1,0 +1,404 @@
+"""Выписки ЕГРЮЛ через API внешней системы и признаки связанности участников (10.12.2026).
+
+Внешняя система запрашивает выписку в ФНС по ИНН юрлица, хранит PDF и отдаёт номер записи (``egrul_extracts``):
+
+* ``POST /api/risk-monitoring/egrul/extracts`` (``{"inn", "region"?}``) → ``201``, ``data.id``, ``data.source_data``
+  (краткие реквизиты ФНС: ``g`` — руководитель, ``r`` — дата регистрации, ``e`` — дата прекращения, если есть),
+  ``data.document.sha256``. Запрос синхронный, ФНС отвечает до минуты; каждый ``POST`` создаёт новую запись;
+* ``GET …/egrul/extracts/{id}/pdf`` — PDF выписки;
+* ``PATCH /api/risk-monitoring/ai-analysis`` (``table = egrul_extracts``) — наш разбор, ``summary`` видна в реестре.
+
+Адрес — тот же ``SYSTEM_URL_*`` окружения, токен — ``SYSTEM_BEARER_KEY`` (``Config.get_risk_api_config``). Только
+юрлица (ИНН из 10 цифр): ИП в ЕГРЮЛ нет. Включено для окружений ``EGRUL_ENVS`` (``configs/settings.py``).
+
+Модуль делит работу на ввод-вывод (:class:`EgrulClient`) и чистые функции: разбор текста выписки
+(:func:`parse_extract`), признаки по профилю (:func:`flags`) и связи между организациями (:func:`links`) — их
+использует профиль организации (:mod:`risk_monitoring.org_profile`).
+"""
+import hashlib
+import re
+from datetime import date, datetime
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from configs.logger import get_logger
+
+logger = get_logger(__name__)
+
+UL_INN_RE = re.compile(r"^\d{10}$")
+
+
+class EgrulError(Exception):
+    """Ошибка запроса выписки. ``stop`` — ФНС ограничила запросы (CAPTCHA, лимит): прогон пора прервать."""
+
+    def __init__(self, message: str, status: Optional[int] = None, stop: bool = False):
+        super().__init__(message)
+        self.status = status
+        self.stop = stop
+
+
+class EgrulClient:
+    """Клиент API выписок ЕГРЮЛ внешней системы (адрес и токен — как у API анализа ИИ окружения)."""
+
+    def __init__(self, http_manager: Any, environment: str, timeout: float = 75.0):
+        from configs.config import Config   # здесь, а не в заголовке: разбор и связи нужны без сетевых зависимостей
+
+        cfg = Config.get_risk_api_config(environment)
+        self.base = cfg["url"].rsplit("/ai-analysis", 1)[0]        # …/api/risk-monitoring
+        self.headers = {k: v for k, v in cfg["headers"].items() if k.lower() != "content-type"}
+        self.http_manager = http_manager
+        self.timeout = timeout
+
+    async def _call(self, method: str, url: str, **kwargs) -> Tuple[int, bytes]:
+        import aiohttp
+
+        session = self.http_manager.get_session()
+        async with session.request(method, url, headers=self.headers,
+                                   timeout=aiohttp.ClientTimeout(total=self.timeout), **kwargs) as resp:
+            return resp.status, await resp.read()
+
+    async def request_extract(self, inn: str, region: Optional[str] = None) -> Dict[str, Any]:
+        """Запрос выписки (новая запись во внешней системе).
+
+        Returns:
+            Dict[str, Any]: ``data`` ответа (``id``, ``ogrn``, ``kpp``, ``name``, ``source_data``, ``document``).
+
+        Raises:
+            EgrulError: 404 — не найдено; 503 с CAPTCHA/ограничением ФНС — ``stop``; прочие — с кодом.
+        """
+        import json
+
+        body = {"inn": inn, **({"region": region} if region else {})}
+        status, raw = await self._call("POST", f"{self.base}/egrul/extracts", json=body)
+        text = raw.decode("utf-8", "replace")
+        if status in (200, 201):
+            return json.loads(text)["data"]
+        stop = status == 429 or (status == 503 and "disabled" not in text)
+        raise EgrulError(f"HTTP {status}: {text[:500]}", status, stop=stop)
+
+    async def download_pdf(self, extract_id: int, sha256: Optional[str] = None) -> bytes:
+        """PDF выписки; при известной контрольной сумме — сверка."""
+        status, raw = await self._call("GET", f"{self.base}/egrul/extracts/{int(extract_id)}/pdf")
+        if status != 200:
+            raise EgrulError(f"PDF выписки {extract_id}: HTTP {status}", status)
+        if sha256 and hashlib.sha256(raw).hexdigest() != sha256:
+            raise EgrulError(f"PDF выписки {extract_id}: контрольная сумма не совпала")
+        return raw
+
+    async def push_analysis(self, api: Any, extract_id: int, analysis: Dict[str, Any]) -> None:
+        """Разбор выписки → ``egrul_extracts.ai_analysis`` (через общий клиент API анализа ИИ)."""
+        await api.patch_ai_analysis("egrul_extracts", int(extract_id), analysis)
+
+
+# ------------------------------------------------------------------ разбор текста выписки
+
+# Заголовки разделов выписки ФНС (по началу строки, без учёта регистра)
+SECTIONS = [
+    ("name", r"^наименование$"),
+    ("address", r"^(место нахождения|адрес)"),
+    ("registration", r"^сведения о регистрации"),
+    ("status", r"^сведения о состоянии"),
+    ("termination", r"^сведения о прекращении"),
+    ("director", r"^сведения о лице, имеющем право без доверенности"),
+    ("founders", r"^сведения об (участниках|учредителях)"),
+    ("okved_main", r"^сведения об основном виде деятельности"),
+    ("okved_extra", r"^сведения о дополнительных видах деятельности"),
+    ("other", r"^сведения (о|об) "),
+]
+ROW_RE = re.compile(r"^\s*(\d{1,4})\s{1,}(\S.*?)\s{2,}(\S.*)$")      # «N  Показатель   Значение»
+INN_RE = re.compile(r"\b(\d{10}|\d{12})\b")
+
+
+def _section(line: str) -> Optional[str]:
+    """Раздел по строке-заголовку (строка без номера, начинается со «Сведения …» и т. п.)."""
+    s = line.strip().lower()
+    if not s or ROW_RE.match(line):
+        return None
+    for key, pat in SECTIONS:
+        if re.match(pat, s):
+            return key
+    return None
+
+
+def rows(text: str) -> List[Tuple[str, str, str]]:
+    """Строки выписки: ``(раздел, показатель, значение)``; перенос значения на следующую строку склеивается."""
+    out: List[Tuple[str, str, str]] = []
+    sec = "head"
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        new = _section(line)
+        if new:
+            sec = new
+            continue
+        m = ROW_RE.match(line)
+        if m:
+            out.append((sec, m.group(2).strip(), m.group(3).strip()))
+        elif out and out[-1][0] == sec and len(line) - len(line.lstrip()) >= 20:
+            # перенос: продолжение значения в правой колонке
+            s, k, v = out[-1]
+            out[-1] = (s, k, f"{v} {line.strip()}")
+    return out
+
+
+def _person(vals: Dict[str, str]) -> Optional[str]:
+    fio = " ".join(vals.get(k, "") for k in ("фамилия", "имя", "отчество")).strip()
+    return re.sub(r"\s+", " ", fio).upper() or None
+
+
+def _people(items: Sequence[Tuple[str, str]], starts: Iterable[str]) -> List[Dict[str, str]]:
+    """Список лиц раздела: новое лицо начинается с показателя из ``starts`` (фамилия, полное наименование), если у
+    текущего уже есть любой из них (физлицо после юрлица и наоборот тоже разделяются)."""
+    starts = set(starts)
+    people: List[Dict[str, str]] = []
+    cur: Dict[str, str] = {}
+    for k, v in items:
+        key = k.lower()
+        if key.startswith("грн"):
+            continue
+        if key in starts and any(s in cur for s in starts):
+            people.append(cur)
+            cur = {}
+        cur.setdefault(key, v)
+    if cur:
+        people.append(cur)
+    return people
+
+
+def norm_address(addr: Optional[str]) -> Optional[str]:
+    """Адрес для сравнения: нижний регистр, без индекса, помещения/офиса и знаков препинания."""
+    if not addr:
+        return None
+    s = addr.lower().replace("ё", "е")
+    s = re.sub(r"\b\d{6}\b", " ", s)
+    s = re.sub(r"\b(помещ\w*|пом|офис|оф|комн\w*|кв|квартира)\b\.?\s*[\w/\-]*", " ", s)
+    s = re.sub(r"[^\w]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip() or None
+
+
+def parse_extract(text: str, source_data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Профиль организации из текста выписки ЕГРЮЛ (``pdftotext -layout``) и кратких реквизитов ФНС.
+
+    Args:
+        text: Текст PDF выписки (может быть пустым — тогда только краткие реквизиты).
+        source_data: ``data.source_data`` ответа API (``g`` — руководитель, ``r`` — дата регистрации, ``e`` — дата
+            прекращения).
+
+    Returns:
+        Dict[str, Any]: ``reg_date``, ``address`` и ``address_key`` (для сравнения), ``director`` (``fio``,
+        ``inn``, ``position``), ``founders`` (``name``, ``inn``, ``share_pct``), ``okved_main``, ``status``
+        (``active`` / ``liquidation`` / ``reorganization`` / ``terminated``), ``unreliable`` (сведения о
+        недостоверности: адрес, руководитель, учредитель), ``parsed`` (разобран ли текст).
+    """
+    sd = source_data or {}
+    rs = rows(text or "")
+    by: Dict[str, List[Tuple[str, str]]] = {}
+    for s, k, v in rs:
+        by.setdefault(s, []).append((k, v))
+    prof: Dict[str, Any] = {"parsed": bool(rs)}
+
+    # адрес: строка «Адрес юридического лица» или части нового формата (субъект, город, улица, дом …)
+    addr_parts = [v for k, v in by.get("address", []) if not k.lower().startswith(("грн", "сведения о недостов"))
+                  and "недостоверн" not in v.lower()]
+    prof["address"] = ", ".join(addr_parts) or None
+    prof["address_key"] = norm_address(prof["address"])
+
+    d = (_people(by.get("director", []), ("фамилия",)) or [{}])[0]
+    fio = _person(d)
+    position = d.get("должность")
+    if not fio and sd.get("g"):            # «ГЕНЕРАЛЬНЫЙ ДИРЕКТОР: Иванов Игорь Владимирович»
+        pos, _, name = str(sd["g"]).partition(":")
+        fio, position = (name.strip().upper() or None), (pos.strip() or None)
+    prof["director"] = {"fio": fio, "inn": (INN_RE.search(d.get("инн", "")) or [None])[0] if d else None,
+                        "position": position} if fio else None
+
+    founders = []
+    for p in _people(by.get("founders", []), ("фамилия", "полное наименование")):
+        name = _person(p) or p.get("полное наименование")
+        inn = INN_RE.search(p.get("инн", ""))
+        share = re.search(r"[\d.,]+", p.get("размер доли (в процентах)", "") or "")
+        if name or inn:
+            founders.append({"name": name, "inn": inn.group(1) if inn else None,
+                             "share_pct": float(share.group(0).replace(",", ".")) if share else None})
+    prof["founders"] = founders
+
+    okved = next((v for k, v in by.get("okved_main", []) if "код" in k.lower()), None)
+    prof["okved_main"] = okved
+
+    reg = sd.get("r") or next((v for k, v in by.get("registration", []) if "дата" in k.lower()), None)
+    m = re.search(r"(\d{2})\.(\d{2})\.(\d{4})", str(reg or ""))
+    prof["reg_date"] = f"{m.group(3)}-{m.group(2)}-{m.group(1)}" if m else None
+
+    state = " ".join(v for _, v in by.get("status", [])).lower()
+    if sd.get("e") or by.get("termination"):
+        prof["status"] = "terminated"
+    elif "ликвидац" in state or "исключ" in state:
+        prof["status"] = "liquidation"
+    elif "реорганиз" in state:
+        prof["status"] = "reorganization"
+    else:
+        prof["status"] = "active"
+
+    unreliable = []
+    for s, k, v in rs:
+        if "недостоверн" in f"{k} {v}".lower():
+            what = {"address": "адрес", "director": "руководитель", "founders": "учредитель"}.get(s, s)
+            if what not in unreliable:
+                unreliable.append(what)
+    prof["unreliable"] = unreliable
+    return prof
+
+
+def text_from_pdf(pdf: bytes) -> str:
+    """Текст PDF выписки (``pdftotext -layout``; без утилиты — ``pypdf``)."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(suffix=".pdf") as f:
+        f.write(pdf)
+        f.flush()
+        if shutil.which("pdftotext"):
+            res = subprocess.run(["pdftotext", "-layout", "-enc", "UTF-8", f.name, "-"], capture_output=True,
+                                 timeout=120)
+            return res.stdout.decode("utf-8", "replace")
+        from pypdf import PdfReader
+
+        return "\n".join(p.extract_text() or "" for p in PdfReader(f.name).pages)
+
+
+# ------------------------------------------------------------------ признаки по профилям
+
+def flags(prof: Dict[str, Any], on: Optional[date] = None, young_months: int = 12) -> List[str]:
+    """Отметки профиля для карточки: «зарегистрирована N мес. назад», ликвидация, недостоверные сведения."""
+    out = []
+    on = on or date.today()
+    if prof.get("reg_date"):
+        reg = date.fromisoformat(prof["reg_date"])
+        months = (on.year - reg.year) * 12 + on.month - reg.month
+        if 0 <= months < young_months:
+            out.append(f"зарегистрирована {months} мес. назад")
+    status = {"liquidation": "в стадии ликвидации", "reorganization": "в стадии реорганизации",
+              "terminated": "деятельность прекращена"}.get(prof.get("status"))
+    if status:
+        out.append(status)
+    if prof.get("unreliable"):
+        out.append("недостоверные сведения: " + ", ".join(prof["unreliable"]))
+    return out
+
+
+def _keys(prof: Dict[str, Any]) -> Dict[str, set]:
+    """Признаки для сравнения: учредители (ИНН или ФИО), руководитель (ИНН или ФИО), адрес."""
+    founders = {f["inn"] or f["name"] for f in prof.get("founders") or [] if f.get("inn") or f.get("name")}
+    d = prof.get("director") or {}
+    people = {x for x in (d.get("inn"), d.get("fio")) if x}
+    return {"founder": founders, "director": people, "address": {prof["address_key"]} if prof.get("address_key")
+            else set(), "people": founders | people}
+
+
+def link(a: Dict[str, Any], b: Dict[str, Any]) -> List[Dict[str, str]]:
+    """Связи двух организаций по выпискам: общий учредитель, руководитель, адрес; учредитель одной — руководитель
+    другой; одна — учредитель другой.
+
+    Returns:
+        List[Dict[str, str]]: ``{"kind", "value"}``; пусто — связи нет.
+    """
+    ka, kb = _keys(a), _keys(b)
+    out = []
+    for v in sorted(ka["founder"] & kb["founder"]):
+        out.append({"kind": "common_founder", "value": v})
+    for v in sorted(ka["director"] & kb["director"]):
+        out.append({"kind": "common_director", "value": v})
+    for v in sorted((ka["founder"] & kb["director"]) | (ka["director"] & kb["founder"])):
+        if not any(x["value"] == v for x in out):
+            out.append({"kind": "founder_director", "value": v})
+    for v in sorted(ka["address"] & kb["address"]):
+        out.append({"kind": "common_address", "value": v})
+    for x, y in ((a, b), (b, a)):
+        if x.get("inn") and x["inn"] in {f.get("inn") for f in y.get("founders") or []}:
+            out.append({"kind": "is_founder", "value": x["inn"]})
+    return out
+
+
+LINK_TITLES = {"common_founder": "общий учредитель", "common_director": "общий руководитель",
+               "founder_director": "учредитель одной — руководитель другой", "common_address": "общий адрес",
+               "is_founder": "одна — учредитель другой"}
+
+
+def links(inns: Sequence[str], profiles: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Попарные связи организаций из ``inns`` по их профилям (``inn → профиль``); без профиля — пропуск."""
+    have = [i for i in dict.fromkeys(str(x) for x in inns) if i in profiles]
+    out = []
+    for i, a in enumerate(have):
+        for b in have[i + 1:]:
+            found = link({**profiles[a], "inn": a}, {**profiles[b], "inn": b})
+            if found:
+                out.append({"inns": [a, b], "links": found,
+                            "text": "; ".join(f"{LINK_TITLES[x['kind']]}: {x['value']}" for x in found)})
+    return out
+
+
+def strong(found: Sequence[Dict[str, Any]]) -> bool:
+    """Связь «сильная» — через людей или участие в капитале; только общий адрес (бизнес-центр) — слабая."""
+    return any(x["kind"] != "common_address" for f in found for x in f["links"])
+
+
+def summary(prof: Dict[str, Any], name: Optional[str] = None) -> str:
+    """Строка ``summary`` для реестра выписок внешней системы."""
+    parts = [name or ""]
+    if prof.get("director"):
+        parts.append(f"руководитель {prof['director']['fio']}")
+    if prof.get("founders"):
+        parts.append(f"учредителей {len(prof['founders'])}")
+    fl = flags(prof)
+    parts.append("; ".join(fl) if fl else "отметок нет")
+    if not prof.get("parsed"):
+        parts.append("текст выписки не разобран — только краткие реквизиты ФНС")
+    return ". ".join(p for p in parts if p) + "."
+
+
+def is_due(stored: Optional[Dict[str, Any]], refresh_days: int, now: Optional[datetime] = None) -> bool:
+    """Нужно ли запрашивать выписку: нет сохранённой или она старше ``refresh_days`` дней."""
+    if not stored or not stored.get("requested_at"):
+        return True
+    at = stored["requested_at"]
+    if isinstance(at, str):
+        at = datetime.fromisoformat(at.replace("Z", "+00:00"))
+    now = now or datetime.now(at.tzinfo)
+    return (now - at).days >= refresh_days
+
+
+def candidates(org_results: Iterable[Dict[str, Any]]) -> List[Tuple[str, str]]:
+    """ИНН юрлиц для проверки по ЕГРЮЛ из результатов организаций — по убыванию важности, без повторов.
+
+    1. победители групп ротации у заказчика (``customer.collusion.rotation``);
+    2. поставщик и уклонившийся участник повторяющихся пар (``supplier.collusion.evasion_pairs``);
+    3. заказчик с «любимым поставщиком» (BEH-006) или признаками сговора и его крупнейший поставщик (для NET-001).
+
+    Args:
+        org_results: ``ai_analysis`` организаций (внутренняя БД).
+
+    Returns:
+        List[Tuple[str, str]]: ``(ИНН, причина)``; только ИНН из 10 цифр (юрлица).
+    """
+    tiers: List[List[Tuple[str, str]]] = [[], [], []]
+    for ai in org_results:
+        org = ai.get("organisation") or {}
+        cust = ai.get("customer") or {}
+        sup = ai.get("supplier") or {}
+        for g in (cust.get("collusion") or {}).get("rotation") or []:
+            tiers[0] += [(w["inn"], "ротация победителей") for w in g.get("winners") or []]
+        for pr in (sup.get("collusion") or {}).get("evasion_pairs") or []:
+            tiers[1] += [(org.get("inn"), "пара «уклонился — заключил»"),
+                         (pr.get("evaded_inn"), "пара «уклонился — заключил»")]
+        codes = {r.get("rule_id") for r in cust.get("risks") or []}
+        if "BEH-006" in codes or (cust.get("collusion") or {}).get("signals"):
+            top = (cust.get("top_suppliers") or [{}])[0]
+            tiers[2] += [(org.get("inn"), "заказчик: связь с поставщиком"),
+                         (top.get("inn"), "крупнейший поставщик заказчика")]
+    out: Dict[str, str] = {}
+    for tier in tiers:
+        for inn, why in tier:
+            inn = str(inn or "").strip()
+            if UL_INN_RE.match(inn) and inn not in out:
+                out[inn] = why
+    return list(out.items())

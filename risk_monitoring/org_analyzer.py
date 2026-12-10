@@ -233,6 +233,14 @@ class OrgAnalyzer:
             check_since = (date.today() - timedelta(days=settings.CHECK_LOOKBACK_DAYS)).isoformat()
             self.checks = control_checks.normalize(await self._safe_query("checks_recent.sql", [check_since])) \
                 if "customer" in self.roles else []
+            # выписки ЕГРЮЛ (rm_egrul): связи победителей, пар уклонения, заказчика и поставщика (10.12.2026)
+            self.egrul = {}
+            if self.repo is not None and hasattr(self.repo, "egrul_profiles") \
+                    and self.env in tuple(getattr(settings, "EGRUL_ENVS", ())):
+                try:
+                    self.egrul = await self.repo.egrul_profiles(self.env)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"Выписки ЕГРЮЛ не прочитаны: {type(e).__name__}: {e}")
             if until:
                 customer_contracts = [c for c in customer_contracts if str(c.get("date_public") or "")[:10] <= until]
                 supplier_contracts = [c for c in supplier_contracts if str(c.get("date_public") or "")[:10] <= until]
@@ -302,7 +310,8 @@ class OrgAnalyzer:
                                                        [c.get("number") for c in mine])),
                                                    check_metrics=control_checks.customer_metrics(
                                                        getattr(self, "checks", []), t["inn"],
-                                                       [c.get("number") for c in mine]))
+                                                       [c.get("number") for c in mine]),
+                                                   egrul_profiles=getattr(self, "egrul", None), inn=t["inn"])
                 progress.note(f"заказчик: закупок {len(mine)}, рисков {len(sec['risks'])}, балл {sec['score']}")
                 async with progress.step("резюме заказчика"):
                     sec["resume"] = await self._resume("customer", name, sec)
@@ -318,7 +327,8 @@ class OrgAnalyzer:
             if mine or sup_black or sup_rnp or filed:
                 sec = org_profile.supplier_section(mine, sup_black, t["inn"], settings,
                                                    (prev.get("supplier") or {}).get("score"), rnp=sup_rnp,
-                                                   complaint_items=filed)
+                                                   complaint_items=filed,
+                                                   egrul_profiles=getattr(self, "egrul", None))
                 progress.note(f"поставщик: контрактов {len(mine)}, рисков {len(sec['risks'])}, балл {sec['score']}")
                 async with progress.step("резюме поставщика"):
                     sec["resume"] = await self._resume("supplier", name, sec)
