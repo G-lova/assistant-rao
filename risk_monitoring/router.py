@@ -1136,7 +1136,7 @@ async def organisation_profile(organisation_id: int, since: Optional[str] = None
 
 
 @router.get("/summary/range")
-async def summary_range(since: str, until: str, organisation_id: Optional[int] = None,
+async def summary_range(since: str, until: str, organisation_id: Optional[int] = None, top: int = 10,
                         x_api_database: str = Header(default="dev", alias="X-API-Database")):
     """Сводка за произвольный период по срезам оценки (этап 3 «анализа на дату»), сразу в ответе.
 
@@ -1148,6 +1148,8 @@ async def summary_range(since: str, until: str, organisation_id: Optional[int] =
         since: Начало периода ``ГГГГ-ММ-ДД``.
         until: Конец периода ``ГГГГ-ММ-ДД``.
         organisation_id: Только закупки этой организации как заказчика (все строки группы).
+        top: Сколько закупок в списках (``to_red``, ``from_red``, ``score_up``, ``score_down``); по умолчанию 10, до
+            5000 — полный список для сверки с дашбордом (14.12.2026).
         x_api_database: Окружение внешней системы.
 
     Returns:
@@ -1182,7 +1184,7 @@ async def summary_range(since: str, until: str, organisation_id: Optional[int] =
         # «вошли в красную зону» — по дням периода, как плитка дашборда и сводки месяца (08.12.2026)
         entered = rs.days_to_red(start, await repo.snapshots_between(env, "contract", since, until, ids),
                                  set(start_hist))
-        out = rs.build(start, end, since, until, entered_red=entered)
+        out = rs.build(start, end, since, until, entered_red=entered, top=max(1, min(int(top), 5000)))
         listed = sorted({x["card_id"] for k in ("to_red", "from_red", "score_up", "score_down") for x in out[k]["items"]})
         if listed:
             cards = {int(r["id"]): r for r in await oa._safe_query("daily_cards.sql", ids=listed)}
