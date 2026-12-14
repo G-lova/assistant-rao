@@ -51,24 +51,52 @@ def _message(status: int, text: str) -> str:
 
 
 class EgrulClient:
-    """Клиент API выписок ЕГРЮЛ внешней системы (адрес и токен — как у API анализа ИИ окружения)."""
+    """Клиент API выписок ЕГРЮЛ внешней системы.
+
+    Адрес — как у API анализа ИИ окружения (``SYSTEM_URL_*``). Токен (14.12.2026, ответ разработчика внешней
+    системы): у запроса выписки и скачивания PDF свой ключ — ``EGRUL_API_TOKEN`` (секрет, в ``.env``); анализ
+    выписки пишется общим клиентом API анализа ИИ с ``SYSTEM_BEARER_KEY``. Без ``EGRUL_API_TOKEN`` — ``SYSTEM_BEARER_KEY``.
+    Лимит внешней системы — 60 вызовов в минуту с IP на оба токена: на ``429`` клиент ждёт ``Retry-After`` и повторяет.
+    """
+
+    RETRY_429 = 2            # повторов после 429
+    RETRY_AFTER_MAX = 90.0   # дольше ждать не будем, сек
 
     def __init__(self, http_manager: Any, environment: str, timeout: float = 75.0):
+        import os
+
         from configs.config import Config   # здесь, а не в заголовке: разбор и связи нужны без сетевых зависимостей
 
         cfg = Config.get_risk_api_config(environment)
         self.base = cfg["url"].rsplit("/ai-analysis", 1)[0]        # …/api/risk-monitoring
         self.headers = {k: v for k, v in cfg["headers"].items() if k.lower() != "content-type"}
+        token = (os.getenv("EGRUL_API_TOKEN") or "").strip()
+        if token:
+            self.headers = {k: v for k, v in self.headers.items() if k.lower() != "authorization"}
+            self.headers["Authorization"] = f"Bearer {token}"
         self.http_manager = http_manager
         self.timeout = timeout
 
     async def _call(self, method: str, url: str, **kwargs) -> Tuple[int, bytes]:
+        """HTTP-вызов; на ``429`` — пауза ``Retry-After`` (не дольше ``RETRY_AFTER_MAX``) и повтор."""
+        import asyncio
+
         import aiohttp
 
         session = self.http_manager.get_session()
-        async with session.request(method, url, headers=self.headers,
-                                   timeout=aiohttp.ClientTimeout(total=self.timeout), **kwargs) as resp:
-            return resp.status, await resp.read()
+        for attempt in range(self.RETRY_429 + 1):
+            async with session.request(method, url, headers=self.headers,
+                                       timeout=aiohttp.ClientTimeout(total=self.timeout), **kwargs) as resp:
+                raw = await resp.read()
+                if resp.status != 429 or attempt == self.RETRY_429:
+                    return resp.status, raw
+                try:
+                    wait = float(resp.headers.get("Retry-After") or 30)
+                except ValueError:
+                    wait = 30.0
+            logger.info(f"ЕГРЮЛ: лимит внешней системы (429), пауза {min(wait, self.RETRY_AFTER_MAX):.0f} с")
+            await asyncio.sleep(min(wait, self.RETRY_AFTER_MAX))
+        return 429, b""
 
     async def request_extract(self, inn: str, region: Optional[str] = None) -> Dict[str, Any]:
         """Запрос выписки (новая запись во внешней системе).

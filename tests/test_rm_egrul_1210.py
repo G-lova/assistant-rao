@@ -223,3 +223,29 @@ class OrgLinksTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClientTokenTest(unittest.TestCase):
+    """14.12.2026: у выписок свой ключ EGRUL_API_TOKEN; без него — общий токен API анализа."""
+
+    def _client(self, token):
+        import os
+        from unittest import mock
+
+        cfg = {"url": "https://rao.example/api/risk-monitoring/ai-analysis",
+               "headers": {"Authorization": "Bearer COMMON", "Content-Type": "application/json"}}
+        env = {"EGRUL_API_TOKEN": token} if token else {}
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch("configs.config.Config.get_risk_api_config", return_value=cfg):
+            if not token:
+                os.environ.pop("EGRUL_API_TOKEN", None)
+            return egrul.EgrulClient(None, "stage")
+
+    def test_own_token(self):
+        c = self._client("EGRUL")
+        self.assertEqual(c.headers["Authorization"], "Bearer EGRUL")
+        self.assertEqual(c.base, "https://rao.example/api/risk-monitoring")
+        self.assertNotIn("Content-Type", c.headers)
+
+    def test_fallback(self):
+        self.assertEqual(self._client(None).headers["Authorization"], "Bearer COMMON")
