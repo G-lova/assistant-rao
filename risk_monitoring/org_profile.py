@@ -259,8 +259,15 @@ def _complaint_risks(m: Dict[str, Any], role: str, settings: Any) -> List[Dict[s
     return []
 
 
-def _collusion(role: str, contracts: Sequence[Dict[str, Any]], settings: Any) -> Dict[str, Any]:
+def _collusion(role: str, contracts: Sequence[Dict[str, Any]], settings: Any,
+               egrul_profiles: Optional[Dict[str, Dict[str, Any]]] = None, inn: Optional[str] = None,
+               top: Sequence[Dict[str, Any]] = ()) -> Dict[str, Any]:
     """Блок ``collusion`` секции и риски по признакам сговора (:mod:`risk_monitoring.collusion`).
+
+    С выписками ЕГРЮЛ (``egrul_profiles``: ИНН → профиль, :mod:`risk_monitoring.egrul`, 10.12.2026) добавляются
+    связи: у группы ротации — ``links`` и NET-004 «связанные победители»; у пары уклонения — ``links`` и уровень
+    NET-003 выше; заказчик и крупнейшие поставщики (``top``) — NET-001; отметки ЕГРЮЛ самой организации
+    (``egrul_flags``: молодая, ликвидация, недостоверные сведения).
 
     Returns:
         Dict[str, Any]: ``block`` (для дашборда: ``bids``, ``rotation`` / ``scenario`` или ``evasion_pairs``,
@@ -283,6 +290,31 @@ def _collusion(role: str, contracts: Sequence[Dict[str, Any]], settings: Any) ->
                                       ("okpd2", "purchases", "share", "max_streak", "avg_discount_pct", "winners")}}],
                                ["Проверить связи победителей (адреса, руководители, учредители, IP-адреса подачи)",
                                 "Сравнить заявки проигравших: не подаются ли они «для вида»"], confidence=0.7))
+        if egrul_profiles:
+            from risk_monitoring import egrul
+
+            for g in rot:
+                g["links"] = egrul.links([w["inn"] for w in g["winners"]], egrul_profiles)
+            for g in [g for g in rot if g["links"]][:3]:
+                risks.append(_risk("NET-004", f"Победители группы ротации по ОКПД2 {g['okpd2']} связаны по выпискам "
+                                              f"ЕГРЮЛ: " + " | ".join(x["text"] for x in g["links"][:3]),
+                                   0.8 if egrul.strong(g["links"]) else 0.5,
+                                   [{"src": "egrul", "signal": "linked_winners", "okpd2": g["okpd2"],
+                                     "links": g["links"]}],
+                                   ["Проверить, не подконтрольны ли победители одному лицу",
+                                    "Сравнить заявки связанных победителей в общих закупках"], confidence=0.8))
+            mine = egrul_profiles.get(str(inn or ""))
+            if mine:
+                ties = egrul.links([str(inn)] + [t["inn"] for t in top], egrul_profiles)
+                ties = [x for x in ties if str(inn) in x["inns"] and egrul.strong([x])]
+                block["supplier_links"] = ties
+                for x in ties[:3]:
+                    other = next(i for i in x["inns"] if i != str(inn))
+                    name = next((t.get("name") for t in top if t["inn"] == other), None) or other
+                    risks.append(_risk("NET-001", f"Заказчик и поставщик {name} связаны по выпискам ЕГРЮЛ: {x['text']}",
+                                       0.7, [{"src": "egrul", "signal": "customer_supplier", **x}],
+                                       ["Проверить конфликт интересов и закупки у этого поставщика"],
+                                       confidence=0.8))
         if sc:
             risks.append(_risk("BEH-003", f"Повторяющийся сценарий: в {len(sc)} закупках при нескольких допущенных "
                                           f"заявках цена почти не снизилась, а затем контракт изменён",
@@ -291,12 +323,26 @@ def _collusion(role: str, contracts: Sequence[Dict[str, Any]], settings: Any) ->
     else:
         pairs = collusion.evasion_pairs(contracts, settings)
         block["evasion_pairs"] = pairs
+        if egrul_profiles and inn:
+            from risk_monitoring import egrul
+
+            for pr in pairs:
+                pr["links"] = egrul.links([str(inn), pr["evaded_inn"]], egrul_profiles)
         for pr in pairs[:3]:
+            tie = pr.get("links") or []
             risks.append(_risk("NET-003", f"Контракт заключён после уклонения участника ИНН {pr['evaded_inn']} — "
-                                          f"{pr['times']} раза",
-                               0.6, [{"src": f"contract:{c['contract_id']}", "signal": "evasion_pair",
-                                      "evaded_inn": pr["evaded_inn"]} for c in pr["contracts"][:5]],
+                                          f"{pr['times']} раза"
+                                          + (f"; по выпискам ЕГРЮЛ участники связаны: {tie[0]['text']}" if tie else ""),
+                               0.8 if tie else 0.6,
+                               [{"src": f"contract:{c['contract_id']}", "signal": "evasion_pair",
+                                 "evaded_inn": pr["evaded_inn"]} for c in pr["contracts"][:5]]
+                               + ([{"src": "egrul", "signal": "linked_pair", "links": tie}] if tie else []),
                                ["Проверить связь поставщика с уклонившимся участником"], confidence=0.7))
+    if egrul_profiles and inn and egrul_profiles.get(str(inn)):
+        from risk_monitoring import egrul
+
+        block["egrul_flags"] = egrul.flags(egrul_profiles[str(inn)],
+                                           young_months=int(getattr(settings, "EGRUL_YOUNG_MONTHS", 12)))
     in_score = bool(getattr(settings, "COLLUSION_IN_SCORE", False))
     block.update(signals=risks, in_score=in_score)
     return {"block": block, "risks": risks if in_score else []}
@@ -305,8 +351,12 @@ def _collusion(role: str, contracts: Sequence[Dict[str, Any]], settings: Any) ->
 def customer_section(contracts: Sequence[Dict[str, Any]], black: Sequence[Dict[str, Any]], settings: Any,
                      previous_score: Optional[float] = None,
                      complaint_items: Sequence[Dict[str, Any]] = (),
-                     check_metrics: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                     check_metrics: Optional[Dict[str, Any]] = None,
+                     egrul_profiles: Optional[Dict[str, Dict[str, Any]]] = None,
+                     inn: Optional[str] = None) -> Dict[str, Any]:
     """Секция ``customer``: метрики, риски, балл заказчика.
+
+    ``egrul_profiles`` / ``inn`` — выписки ЕГРЮЛ (ИНН → профиль) и ИНН заказчика: связи в блоке ``collusion``.
 
     Args:
         contracts: Закупки заказчика за период.
@@ -372,7 +422,7 @@ def customer_section(contracts: Sequence[Dict[str, Any]], black: Sequence[Dict[s
 
         m["control_checks"] = check_metrics
         risks += control_checks.customer_risks(check_metrics, settings)
-    coll = _collusion("customer", contracts, settings)
+    coll = _collusion("customer", contracts, settings, egrul_profiles, inn, top)
     risks += coll["risks"]
     sec = _finish(m, risks, previous_score, settings, top_suppliers=top, collusion=coll["block"])
     if getattr(settings, "CUSTOMER_SCORE_MODEL", "aggregate") == "quality":
@@ -403,8 +453,11 @@ def customer_section(contracts: Sequence[Dict[str, Any]], black: Sequence[Dict[s
 def supplier_section(contracts: Sequence[Dict[str, Any]], black: Sequence[Dict[str, Any]], inn: str, settings: Any,
                      previous_score: Optional[float] = None, today: Optional[date] = None,
                      rnp: Sequence[Dict[str, Any]] = (),
-                     complaint_items: Sequence[Dict[str, Any]] = ()) -> Dict[str, Any]:
+                     complaint_items: Sequence[Dict[str, Any]] = (),
+                     egrul_profiles: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
     """Секция ``supplier``: метрики, риски, балл поставщика.
+
+    ``egrul_profiles`` — выписки ЕГРЮЛ (ИНН → профиль): связи пар уклонения и отметки в блоке ``collusion``.
 
     Участники процедур в ЕИС скрыты: о поставщике известны только его контракты (победы) и поданные им жалобы
     (заявитель раскрывается в жалобе) — ``metrics.complaints``, ``metrics.known_participations``.
@@ -462,7 +515,7 @@ def supplier_section(contracts: Sequence[Dict[str, Any]], black: Sequence[Dict[s
         # известное участие: закупки, где поставщик победил или подал жалобу
         m["known_participations"] = len({str(c.get("number")) for c in contracts if c.get("number")}
                                         | {c["purchase_number"] for c in complaint_items if c.get("purchase_number")})
-    coll = _collusion("supplier", contracts, settings)
+    coll = _collusion("supplier", contracts, settings, egrul_profiles, inn)
     risks += coll["risks"]
     return _finish(m, risks, previous_score, settings, top_customers=top, collusion=coll["block"],
                    registry=[{"black_list_id": b.get("id"), "deal_number": b.get("deal_number"),

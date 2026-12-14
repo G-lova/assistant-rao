@@ -1810,3 +1810,150 @@ async def start_bids_backfill(environment: str, restart: bool = False) -> Dict[s
         await repo.save_rm_result(env, BIDS_RUN_KIND, 0, state, False)
     rm_bids_backfill_task.apply_async(args=[environment, after], queue="risk_monitoring")
     return {**state, "started": True}
+
+
+# --- выписки ЕГРЮЛ (risk_monitoring/egrul.py, связанность участников, 10.12.2026) ---------------------------------
+
+EGRUL_RUN_KIND = "egrul_run"   # ai_rm_results: ход последнего прогона (id 0)
+
+
+async def egrul_check(environment: str, inns: Optional[List[str]] = None, force: bool = False,
+                      limit: Optional[int] = None) -> Dict[str, Any]:
+    """Прогон выписок ЕГРЮЛ: запрос в ФНС через API внешней системы, разбор PDF, запись во внутреннюю БД
+    (``rm_egrul``) и разбора — в ``egrul_extracts.ai_analysis`` внешней системы.
+
+    Args:
+        environment: Окружение; модуль работает только в ``EGRUL_ENVS``.
+        inns: ИНН для проверки; ``None`` — кандидаты из профилей организаций (:func:`egrul.candidates`).
+        force: Запросить и свежие выписки (моложе ``EGRUL_REFRESH_DAYS``).
+        limit: Не больше выписок (по умолчанию ``EGRUL_MAX_PER_RUN``).
+
+    Returns:
+        Dict[str, Any]: ``candidates``, ``requested`` (новых запросов в ФНС), ``reused`` (взята уже сохранённая во
+        внешней системе выписка), ``fresh`` (пропущено: разбор свежий), ``not_found``,
+        ``errors``, ``stopped`` (ФНС ограничила запросы — прогон прерван), ``inns`` (запрошенные).
+    """
+    import asyncio as _asyncio
+
+    from configs import settings
+    from configs.ai_repo import AIRepo
+    from configs.http_client_manager import HTTPClientManager
+    from risk_monitoring import egrul
+    from risk_monitoring.risk_monitoring_api import RiskMonitoringAPI
+
+    env = environment.lower()
+    if env not in tuple(getattr(settings, "EGRUL_ENVS", ())):
+        return {"status": "disabled", "env": env}
+    out: Dict[str, Any] = {"candidates": 0, "requested": 0, "fresh": 0, "not_found": 0, "errors": 0,
+                           "stopped": None, "inns": []}
+    async with HTTPClientManager(timeout=float(settings.EGRUL_TIMEOUT_SEC) + 15) as mgr, AIRepo() as repo:
+        if inns is None:
+            orgs, after = [], 0
+            while True:
+                page = await repo.list_rm_page(env, "organisation", after, 500)
+                if not page:
+                    break
+                orgs += [r.get("ai_analysis") or {} for r in page]
+                after = int(page[-1]["external_id"])
+            todo = egrul.candidates(orgs)
+        else:
+            todo = [(str(i).strip(), "по запросу") for i in inns if egrul.UL_INN_RE.match(str(i).strip())]
+        out["candidates"] = len(todo)
+        stored = await repo.egrul_rows(env, [i for i, _ in todo])
+        client = egrul.EgrulClient(mgr, env, timeout=float(settings.EGRUL_TIMEOUT_SEC))
+        api = RiskMonitoringAPI(mgr, env)
+        # выписки, уже сохранённые во внешней системе (в т. ч. запрошенные через сайт): последняя по ИНН не старше
+        # EGRUL_REFRESH_DAYS берётся вместо нового запроса в ФНС
+        existing: Dict[str, Dict[str, Any]] = {}
+        if not force and todo:
+            try:
+                existing = await _egrul_existing(mgr, env, [i for i, _ in todo], int(settings.EGRUL_REFRESH_DAYS))
+            except Exception as e:  # noqa: BLE001 — без этого запроса просто запросим в ФНС
+                logger.warning(f"ЕГРЮЛ: сохранённые выписки не прочитаны: {type(e).__name__}: {e}")
+        out["reused"] = 0
+        cap = int(limit or settings.EGRUL_MAX_PER_RUN)
+        for inn, why in todo:
+            if out["requested"] >= cap:
+                break
+            if not force and not egrul.is_due(stored.get(inn), int(settings.EGRUL_REFRESH_DAYS)):
+                out["fresh"] += 1
+                continue
+            data = existing.get(inn)
+            asked = data is None                 # запрос в ФНС (после него — пауза)
+            if asked:
+                out["requested"] += 1
+                out["inns"].append(inn)
+            else:
+                out["reused"] += 1
+            try:
+                if data is None:
+                    data = await client.request_extract(inn)
+                doc = data.get("document") or {}
+                text = ""
+                try:
+                    text = egrul.text_from_pdf(await client.download_pdf(int(data["id"]), doc.get("sha256")))
+                except Exception as e:  # noqa: BLE001 — без PDF остаются краткие реквизиты ФНС
+                    logger.warning(f"ЕГРЮЛ {inn}: PDF не прочитан: {type(e).__name__}: {e}")
+                prof = egrul.parse_extract(text, data.get("source_data"))
+                prof["reason"] = why
+                await repo.save_egrul(env, inn, int(data["id"]), doc.get("sha256"), data.get("name"), prof, None)
+                try:
+                    await client.push_analysis(api, int(data["id"]), {
+                        "summary": egrul.summary(prof, data.get("name")), "profile": prof,
+                        "flags": egrul.flags(prof, young_months=int(settings.EGRUL_YOUNG_MONTHS)),
+                        "analyzed_at": _now_iso()})
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"ЕГРЮЛ {inn}: разбор не записан во внешнюю систему: {type(e).__name__}: {e}")
+            except egrul.EgrulError as e:
+                if e.status == 404:
+                    out["not_found"] += 1
+                else:
+                    out["errors"] += 1
+                await repo.save_egrul(env, inn, None, None, None, None, str(e)[:500])
+                if e.stop:
+                    out["stopped"] = str(e)[:300]
+                    logger.warning(f"ЕГРЮЛ: ФНС ограничила запросы, прогон прерван: {e}")
+                    break
+            except Exception as e:  # noqa: BLE001
+                out["errors"] += 1
+                logger.warning(f"ЕГРЮЛ {inn}: {type(e).__name__}: {e}")
+            if asked:
+                await _asyncio.sleep(float(settings.EGRUL_PAUSE_SEC))
+        await repo.save_rm_result(env, EGRUL_RUN_KIND, 0, {**out, "finished_at": _now_iso()}, False)
+    return out
+
+
+async def _egrul_existing(mgr: Any, env: str, inns: List[str], days: int) -> Dict[str, Dict[str, Any]]:
+    """Последняя выписка по каждому ИНН из ``egrul_extracts`` внешней БД не старше ``days`` дней — в виде ``data``
+    ответа API (``id``, ``name``, ``source_data``, ``document.sha256``)."""
+    import json as _json
+    from datetime import date as _date, timedelta as _td
+
+    from configs.config import Config
+    from configs.data_fetcher import DataFetcher
+    from risk_monitoring import rm_sql
+
+    db = Config().get_database_config(env)
+    fetcher = DataFetcher(db.url, db.headers, mgr)
+    since = (_date.today() - _td(days=days)).isoformat()
+    out: Dict[str, Dict[str, Any]] = {}
+    for r in await rm_sql.fetch_rows(fetcher, "egrul_extracts_by_inn.sql", head=[since], inns=inns):
+        inn = str(r.get("inn") or "")
+        if inn in out:          # строки отсортированы: первая по ИНН — самая свежая
+            continue
+        sd = r.get("source_data")
+        if isinstance(sd, str):
+            try:
+                sd = _json.loads(sd)
+            except ValueError:
+                sd = None
+        out[inn] = {"id": int(r["id"]), "name": r.get("name"), "source_data": sd or {},
+                    "document": {"sha256": r.get("sha256")}}
+    return out
+
+
+@celery_app.task(bind=True, name="rm_egrul_task", soft_time_limit=21000, time_limit=21600)
+def rm_egrul_task(self, environment: str, inns: Optional[List[str]] = None, force: bool = False,
+                  limit: Optional[int] = None) -> Dict[str, Any]:
+    """Фоновый прогон выписок ЕГРЮЛ (:func:`egrul_check`). Связи появятся в профилях после пересчёта организаций."""
+    return asyncio.run(_pulsed(egrul_check(environment, inns, force, limit), self.name, self.request.id))
