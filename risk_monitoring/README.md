@@ -172,7 +172,9 @@
 ## Выписки ЕГРЮЛ и связанность участников (`risk_monitoring/egrul.py`, 10.12.2026)
 
 Выписки запрашиваются через API внешней системы (`POST /api/risk-monitoring/egrul/extracts`, PDF —
-`GET …/extracts/{id}/pdf`); адрес — `SYSTEM_URL_*` окружения, токен — `SYSTEM_BEARER_KEY`. Только юрлица (ИНН из
+`GET …/extracts/{id}/pdf`); адрес — `SYSTEM_URL_*` окружения, токен выписок — `EGRUL_API_TOKEN` в `.env`
+(без него — `SYSTEM_BEARER_KEY`), разбор пишется в `egrul_extracts.ai_analysis` с `SYSTEM_BEARER_KEY`. Лимит внешней
+системы — 60 вызовов в минуту с IP на оба токена; на `429` клиент ждёт `Retry-After` и повторяет. Только юрлица (ИНН из
 10 цифр). Включено для окружений `EGRUL_ENVS` (сейчас только `stage`).
 
 **Прогон.** `POST /risk-monitoring/egrul/check` (тело необязательно: `{"inns": [...], "force": false,
