@@ -477,6 +477,22 @@ def is_due(stored: Optional[Dict[str, Any]], refresh_days: int, now: Optional[da
     return (now - at).days >= refresh_days
 
 
+def newer_available(stored: Optional[Dict[str, Any]], existing: Optional[Dict[str, Any]]) -> bool:
+    """Есть ли во внешней системе выписка новее сохранённой у нас, которую стоит разобрать без запроса в ФНС
+    (15.12.2026: у 7727083115 сохранена выписка без PDF, а через сайт запросили новую — она лежала без разбора).
+
+    Берётся, если у нас нет выписки, сохранённая не разобрана (``parsed = false``) или у внешней id больше.
+    """
+    if not existing or existing.get("id") is None:
+        return False
+    if not stored or stored.get("extract_id") is None:
+        return True
+    if int(existing["id"]) == int(stored["extract_id"]):
+        return False
+    prof = stored.get("profile") or {}
+    return prof.get("parsed") is False or int(existing["id"]) > int(stored["extract_id"])
+
+
 def candidates(org_results: Iterable[Dict[str, Any]]) -> List[Tuple[str, str]]:
     """ИНН юрлиц для проверки по ЕГРЮЛ из результатов организаций — по убыванию важности, без повторов.
 
