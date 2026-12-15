@@ -1188,7 +1188,8 @@ async def summary_range(since: str, until: str, organisation_id: Optional[int] =
         listed = sorted({x["card_id"] for k in ("to_red", "from_red", "score_up", "score_down") for x in out[k]["items"]})
         if listed:
             cards = {int(r["id"]): r for r in await oa._safe_query("daily_cards.sql", ids=listed)}
-            out = rs.build(start, end, since, until, cards, entered_red=entered)
+            # top передаётся и сюда: без него второй проход (с реквизитами) снова обрезал списки до 10 (15.12.2026)
+            out = rs.build(start, end, since, until, cards, entered_red=entered, top=max(1, min(int(top), 5000)))
     if organisation_id:
         out["organisation_id"] = organisation_id
     return out
