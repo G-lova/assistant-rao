@@ -372,8 +372,11 @@ def rotation(contracts: Sequence[Dict[str, Any]], cfg: Any, competitive: Any) ->
             inn = str(c["supplier_inn"]).strip()
             streak = streak + 1 if inn == prev else 1
             best, prev = max(best, streak), inn
+        # снижение вне WIN_DISCOUNT_RANGE (цена за единицу: «−12 713 %») не в счёт — иначе среднее уходит в минус
+        # и ротация проходит порог «среднее снижение ≤ 3 %» на мусорном значении (15.12.2026)
+        lo, hi = getattr(cfg, "WIN_DISCOUNT_RANGE", (0.0, 100.0))
         disc = [d for d in (_num(c.get("win_discount_pct")) for c in rows
-                            if str(c["supplier_inn"]).strip() in group) if d is not None]
+                            if str(c["supplier_inn"]).strip() in group) if d is not None and lo <= d <= hi]
         avg = round(sum(disc) / len(disc), 2) if disc else None
         if share >= float(getattr(cfg, "COLLUSION_ROTATION_SHARE", 0.8)) \
                 and best <= int(getattr(cfg, "COLLUSION_ROTATION_MAX_STREAK", 2)) \

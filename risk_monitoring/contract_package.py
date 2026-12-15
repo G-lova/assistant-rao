@@ -119,6 +119,19 @@ def num(v: Any) -> Optional[float]:
         return None
 
 
+def discount(v: Any, bounds: Sequence[float] = (0.0, 100.0)) -> Optional[float]:
+    """Снижение цены победителем, %, если оно в допустимом диапазоне (``WIN_DISCOUNT_RANGE``); иначе ``None``.
+
+    Отрицательное «снижение» даёт закупка с ценой за единицу: НМЦК — сумма цен единиц, цена контракта — максимальное
+    значение (15.12.2026, −12 713 % у ЦОД Минобрнауки). Такое значение — не снижение, а другая база.
+    """
+    d = num(v)
+    if d is None:
+        return None
+    lo, hi = bounds
+    return d if lo <= d <= hi else None
+
+
 def flag(v: Any) -> Optional[bool]:
     """Логическое значение ``dataset`` («true» / «false» / 1 / 0); иначе ``None``."""
     if isinstance(v, bool):

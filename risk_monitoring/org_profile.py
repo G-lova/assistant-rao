@@ -96,14 +96,24 @@ def _hhi(contracts: Sequence[Dict[str, Any]], inn_key: str) -> Optional[float]:
     return round(sum((v / total * 100) ** 2 for v in sums.values()), 1) if total else None
 
 
-def common_metrics(contracts: Sequence[Dict[str, Any]], demping_pct: float) -> Dict[str, Any]:
-    """Метрики, общие для обеих ролей: объёмы, конкуренция, демпинг, изменения, расторжения."""
+def common_metrics(contracts: Sequence[Dict[str, Any]], demping_pct: float,
+                   discount_range: Sequence[float] = (0.0, 100.0)) -> Dict[str, Any]:
+    """Метрики, общие для обеих ролей: объёмы, конкуренция, демпинг, изменения, расторжения.
+
+    Args:
+        contracts: Закупки организации.
+        demping_pct: Снижение цены, %, с которого контракт демпинговый.
+        discount_range: Допустимое снижение цены победителем (``WIN_DISCOUNT_RANGE``); значения вне него не входят в
+            среднее снижение и демпинг, их число — ``discount_excluded`` (15.12.2026).
+    """
     n = len(contracts)
     comp = [c for c in contracts if _competitive(c)]
     noncomp = [c for c in contracts if _competitive(c) is False]
     comp_apps = [c for c in comp if cp.num(c.get("app_count")) is not None or cp.flag(c.get("single_app_flag")) is not None]
     single_app = [c for c in comp_apps if cp.flag(c.get("single_app_flag")) or cp.num(c.get("app_count")) == 1]
-    disc = [cp.num(c.get("win_discount_pct")) for c in contracts if cp.num(c.get("win_discount_pct")) is not None]
+    # снижение вне допустимого диапазона (закупки с ценой за единицу: −12 713 % у id 381) — не снижение
+    raw_disc = [c.get("win_discount_pct") for c in contracts if cp.num(c.get("win_discount_pct")) is not None]
+    disc = [d for d in (cp.discount(v, discount_range) for v in raw_disc) if d is not None]
     scores = [cp.num(c.get("score")) for c in contracts if cp.num(c.get("score")) is not None]
     # заключённые контракты — база для изменений, расторжений и пеней (05.12.2026: доли считались от всех закупок,
     # а изменить или расторгнуть можно только заключённый контракт)
@@ -127,6 +137,7 @@ def common_metrics(contracts: Sequence[Dict[str, Any]], demping_pct: float) -> D
         "single_application_base": len(comp_apps),       # конкурентные закупки с известным числом заявок
         "avg_discount_pct": round(sum(disc) / len(disc), 2) if disc else None,
         "discount_base": len(disc),                      # закупки с известным снижением цены (и для демпинга)
+        "discount_excluded": len(raw_disc) - len(disc),  # снижение вне WIN_DISCOUNT_RANGE (цена за единицу и т. п.)
         "demping": demping,
         "demping_share": _share(demping, len(disc)),
         "modified": modified,
@@ -370,7 +381,7 @@ def customer_section(contracts: Sequence[Dict[str, Any]], black: Sequence[Dict[s
     Returns:
         Dict[str, Any]: ``metrics``, ``top_suppliers``, ``risks``, ``score``, ``zone``, ``delta``, ``top_factors``.
     """
-    m = common_metrics(contracts, settings.DEMPING_PCT)
+    m = common_metrics(contracts, settings.DEMPING_PCT, getattr(settings, "WIN_DISCOUNT_RANGE", (0.0, 100.0)))
     with_supplier = [c for c in contracts if c.get("supplier_inn")]
     top = _top(with_supplier, "supplier_inn", "supplier_name")
     m["suppliers"] = len({str(c["supplier_inn"]).strip() for c in with_supplier})
@@ -475,7 +486,7 @@ def supplier_section(contracts: Sequence[Dict[str, Any]], black: Sequence[Dict[s
     Returns:
         Dict[str, Any]: Как у :func:`customer_section`, с ``top_customers`` и ``registry``.
     """
-    m = common_metrics(contracts, settings.DEMPING_PCT)
+    m = common_metrics(contracts, settings.DEMPING_PCT, getattr(settings, "WIN_DISCOUNT_RANGE", (0.0, 100.0)))
     top = _top(contracts, "customer_inn", "customer_name")
     m["customers"] = len({str(c.get("customer_inn")).strip() for c in contracts if c.get("customer_inn")})
     m["with_customer"] = sum(1 for c in contracts if c.get("customer_inn"))
