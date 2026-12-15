@@ -40,7 +40,7 @@ WITH experts AS (
 	LEFT JOIN (
 		expertise_experts ee
 		INNER JOIN expertises e
-		ON e.id = ee.expertise_id AND e.deleted_at IS NULL
+		ON e.id = ee.expertise_id AND e.deleted_at IS NULL AND (e.status IS NULL OR e.status <> {{EXCLUDED_STATUS}})
 	)
 	ON u.id = ee.expert_id 
 	WHERE u.`role` = 'expert' 
