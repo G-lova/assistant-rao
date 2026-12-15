@@ -55,5 +55,39 @@ class RangeTopTest(unittest.TestCase):
         self.assertEqual(src.count("entered_red=entered, top=max(1, min(int(top), 5000))"), 2)
 
 
+class DeletedCardsTest(unittest.TestCase):
+    """Сводка за период не считает карточки, удалённые из внешней БД (на проде — 42 лишних перехода за ноябрь)."""
+
+    def test_filter(self):
+        import asyncio
+
+        path = Path(__file__).resolve().parents[1] / "risk_monitoring" / "router.py"
+        src = path.read_text(encoding="utf-8")
+        self.assertIn("_existing_contract_ids(oa,", src)
+        self.assertIn('"deleted_excluded"', src)
+        # сама функция: порции и сбой запроса → None (сводка без отбора, а не пустая)
+        ns: dict = {}
+        start = src.index("async def _existing_contract_ids")
+        body = src[start:]
+        exec("from typing import Any, Optional\nimport logging\nlogger = logging.getLogger('t')\n" + body, ns)
+        fn = ns["_existing_contract_ids"]
+
+        class OA:
+            calls = []
+
+            async def _query(self, name, **kw):
+                OA.calls.append(len(kw["ids"]))
+                return [{"id": i} for i in kw["ids"] if i % 2 == 0]
+
+        class Broken:
+            async def _query(self, name, **kw):
+                raise RuntimeError("db down")
+
+        got = asyncio.run(fn(OA(), set(range(1, 12)), chunk=5))
+        self.assertEqual(got, {2, 4, 6, 8, 10})
+        self.assertEqual(OA.calls, [5, 5, 1])
+        self.assertIsNone(asyncio.run(fn(Broken(), {1, 2})))
+
+
 if __name__ == "__main__":
     unittest.main()
