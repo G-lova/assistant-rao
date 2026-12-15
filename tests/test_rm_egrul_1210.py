@@ -221,8 +221,6 @@ class OrgLinksTest(unittest.TestCase):
         self.assertNotIn("egrul_flags", out["block"])
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class ClientTokenTest(unittest.TestCase):
@@ -249,3 +247,21 @@ class ClientTokenTest(unittest.TestCase):
 
     def test_fallback(self):
         self.assertEqual(self._client(None).headers["Authorization"], "Bearer COMMON")
+
+
+class NewerAvailableTest(unittest.TestCase):
+    """Новая выписка во внешней системе подхватывается без запроса в ФНС (15.12.2026)."""
+
+    def test_rules(self):
+        from risk_monitoring import egrul as eg
+
+        self.assertFalse(eg.newer_available({"extract_id": 4}, None))
+        self.assertTrue(eg.newer_available(None, {"id": 4}))
+        self.assertFalse(eg.newer_available({"extract_id": 4, "profile": {"parsed": True}}, {"id": 4}))
+        self.assertTrue(eg.newer_available({"extract_id": 1, "profile": {"parsed": False}}, {"id": 4}))
+        self.assertTrue(eg.newer_available({"extract_id": 1, "profile": {"parsed": True}}, {"id": 4}))
+        self.assertFalse(eg.newer_available({"extract_id": 5, "profile": {"parsed": True}}, {"id": 4}))
+
+
+if __name__ == "__main__":
+    unittest.main()

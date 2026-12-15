@@ -271,6 +271,16 @@ def purchase_signals(rows: Sequence[Dict[str, Any]], nmck: Optional[float], supp
     return out
 
 
+def _cover_fragment(signal: Dict[str, Any]) -> str:
+    """Короткая строка доказательства подставных предложений: «допущено 3, снижение 0,40 %, разрыв 0,10 %»."""
+    parts = [f"допущено {signal['admitted']}", f"снижение {signal['drop_pct']:.2f} %".replace(".", ",")]
+    if signal.get("gap_pct") is not None:
+        parts.append(f"разрыв {signal['gap_pct']:.2f} %".replace(".", ","))
+    if signal.get("silent"):
+        parts.append(f"без ценовых предложений {signal['silent']}")
+    return ", ".join(parts)
+
+
 def cover_risk(signal: Dict[str, Any], bids: Dict[str, Any]) -> Dict[str, Any]:
     """Риск BEH-005 «подставные предложения» во внешнем формате (доказательство — заявки протокола)."""
     from risk_monitoring import risk_catalog
@@ -282,8 +292,10 @@ def cover_risk(signal: Dict[str, Any], bids: Dict[str, Any]) -> Dict[str, Any]:
             + ".")
     return {"rule_id": "BEH-005", "title": risk_catalog.title("BEH-005"), "description": text,
             "level": signal["level"], "confidence": 0.8, "law": None, "source": "rule", "signal": "cover_bidding",
+            # fragment — та же суть строкой (15.12.2026): панель риска дашборда показывает цитату, а таблицу bids
+            # не умеет; строка — запасной вид доказательства, пока таблица не сделана
             "evidence": [{"src": f"xml:{bids.get('xml_id')}", "protocol_at": bids.get("protocol_at"),
-                          "bids": bids.get("items")}],
+                          "fragment": _cover_fragment(signal), "bids": bids.get("items")}],
             "verification_needed": ["Сравнить предложения участников и ход торгов; проверить, не связаны ли "
                                     "участники (адреса, руководители, учредители)",
                                     "Проверить, не повторяется ли такой исход у заказчика по тому же предмету"]}

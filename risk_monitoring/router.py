@@ -35,7 +35,7 @@
 Повторный анализ уже проанализированных документов (``force``, ``recompute``) разрешён только
 в режиме отладки (``configs.settings.RISK_MONITORING_DEBUG``).
 """
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from fastapi import APIRouter, Header, HTTPException, Request, status
 from pydantic import Field, field_validator
@@ -1184,6 +1184,17 @@ async def summary_range(since: str, until: str, organisation_id: Optional[int] =
         # «вошли в красную зону» — по дням периода, как плитка дашборда и сводки месяца (08.12.2026)
         entered = rs.days_to_red(start, await repo.snapshots_between(env, "contract", since, until, ids),
                                  set(start_hist))
+        # карточки, удалённые из внешней БД, не в счёт (15.12.2026): их срезы остаются у нас, а дашборд их не видит —
+        # на проде за ноябрь это дало 42 лишних перехода в красную зону. С organisation_id ids уже из внешней БД
+        deleted = 0
+        if not organisation_id:
+            alive = await _existing_contract_ids(oa, set(start) | set(end) | set(entered))
+            if alive is not None:
+                gone = (set(start) | set(end) | set(entered)) - alive
+                deleted = len(gone)
+                start = {k: v for k, v in start.items() if k not in gone}
+                end = {k: v for k, v in end.items() if k not in gone}
+                entered = {k: v for k, v in entered.items() if k not in gone}
         out = rs.build(start, end, since, until, entered_red=entered, top=max(1, min(int(top), 5000)))
         listed = sorted({x["card_id"] for k in ("to_red", "from_red", "score_up", "score_down") for x in out[k]["items"]})
         if listed:
@@ -1192,4 +1203,30 @@ async def summary_range(since: str, until: str, organisation_id: Optional[int] =
             out = rs.build(start, end, since, until, cards, entered_red=entered, top=max(1, min(int(top), 5000)))
     if organisation_id:
         out["organisation_id"] = organisation_id
+    else:
+        out["contracts"]["deleted_excluded"] = deleted   # удалены из внешней БД — не учтены нигде в сводке
     return out
+
+
+async def _existing_contract_ids(oa: Any, ids: set, chunk: int = 5000) -> Optional[set]:
+    """Какие карточки закупок есть во внешней БД (``existing_contract_ids.sql``, порциями).
+
+    Args:
+        oa: ``OrgAnalyzer`` (его подключение к внешней БД).
+        ids: id карточек из срезов.
+        chunk: Размер порции ``IN (…)``.
+
+    Returns:
+        Optional[set]: id существующих карточек; ``None`` — запрос не выполнен (тогда сводка считается без отбора,
+        а не обнуляется).
+    """
+    found: set = set()
+    todo = sorted(int(i) for i in ids)
+    try:
+        for i in range(0, len(todo), chunk):
+            rows = await oa._query("existing_contract_ids.sql", ids=todo[i:i + chunk])
+            found.update(int(r["id"]) for r in rows)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"Проверка существования карточек не выполнена: {type(e).__name__}: {e}")
+        return None
+    return found
