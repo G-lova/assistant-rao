@@ -761,6 +761,13 @@ def _history_summary(results: List[Dict[str, Any]]) -> Dict[str, int]:
     return {"contracts": len(results), "done": sum(1 for r in results if r.get("status") == "done"),
             "no_events": sum(1 for r in results if r.get("status") == "no_events"),
             "errors": sum(1 for r in results if r.get("status") in ("error", "not_found")),
+            # 15.12.2026: в errors входят и закупки, которых нет во внешней БД (удалены, а результат у нас остался) —
+            # отдельно, чтобы отличать от сбоев расчёта; образец сбоя — сразу в ходе прохода
+            "not_found": sum(1 for r in results if r.get("status") == "not_found"),
+            "failed": sum(1 for r in results if r.get("status") == "error"),
+            "error_sample": next((f"{r['card_id']}: {r.get('error')}" for r in results if r.get("status") == "error"),
+                                 None),
+            "not_found_sample": next((str(r["card_id"]) for r in results if r.get("status") == "not_found"), None),
             "snapshots_written": sum(int(r.get("written") or 0) for r in results),
             "pushed": sum(1 for p in pushed if isinstance(p, dict) and not p.get("error")),
             "push_errors": sum(1 for p in pushed if isinstance(p, dict) and p.get("error")),
@@ -846,6 +853,10 @@ async def _history_all_step(environment: str, run_id: str, after_id: int, until:
                 totals[k] = int(totals.get(k) or 0) + int(v or 0)
         if summary.get("push_error_sample"):
             state["last_push_error"] = summary["push_error_sample"]   # причина — сразу в GET хода прохода
+        if summary.get("error_sample"):
+            state["last_error"] = summary["error_sample"]
+        if summary.get("not_found_sample"):
+            state["last_not_found"] = summary["not_found_sample"]
         state.update(after_id=ids[-1], updated_at=_now_iso())
         await repo.save_rm_result(env, HISTORY_RUN_KIND, 0, state, False)
         return {"status": "running", "after_id": ids[-1], "page": summary}
