@@ -51,6 +51,34 @@ def apply_rating_start(sql: str, start: Optional[str] = None) -> str:
     return sql.replace("{{RATING_START}}", start)
 
 
+def apply_excluded_status(sql: str, status: Optional[int] = None) -> str:
+    """Подставляет в SQL рейтинга код статуса «Исключена из работы» (``{{EXCLUDED_STATUS}}``).
+
+    Экспертизы с этим статусом (доработка № 48 платформы экспертиз, ``settings.EXPERTISE_STATUS_EXCLUDED`` = 9)
+    отсекаются в соединении ``expertise_experts`` с ``expertises``, поэтому из рейтинга выпадают вместе со всем,
+    что по ним посчитано: работы, принятые, повторные загрузки, просрочки и критерии 4–5 (оценки). Фильтр — по
+    текущему статусу, так что исключение обратимо: экспертиза, которой вернули прежний статус, снова учитывается.
+
+    Код подставляется в текст запроса, а не привязкой: число привязок (``?``) у запроса остаётся прежним.
+
+    Args:
+        sql: Текст запроса.
+        status: Код статуса (по умолчанию — ``settings.EXPERTISE_STATUS_EXCLUDED``).
+
+    Returns:
+        str: Запрос с подставленным кодом.
+
+    Raises:
+        ValueError: Код не целое число (защита от подстановки произвольного текста в SQL).
+    """
+    from configs import settings
+
+    status = settings.EXPERTISE_STATUS_EXCLUDED if status is None else status
+    if isinstance(status, bool) or not re.fullmatch(r"\d+", str(status)):
+        raise ValueError(f"EXPERTISE_STATUS_EXCLUDED должен быть целым числом, получено {status!r}")
+    return sql.replace("{{EXCLUDED_STATUS}}", str(int(status)))
+
+
 def brief(ids, limit: int = 15) -> str:
     """Короткая запись множества ID для журнала: «29: [43, 113, …] (+14)».
 
@@ -739,8 +767,8 @@ class RatingPipeline:
         Returns:
             dict: Словарь с рейтингами экспертов в формате {expert_id: rating}.
         """
-        # Загрузка SQL запроса
-        sql_query = await load_sql_query_async(sql_file_path)
+        # Загрузка SQL запроса; экспертизы со статусом «Исключена из работы» в рейтинг не идут
+        sql_query = apply_excluded_status(await load_sql_query_async(sql_file_path))
         
         # Получение данных с рассчитанными рейтингами
         df = await self.data_fetcher.fetch_async_expertise_data(sql_query, bindings=[end_date, start_date] + [start_date, end_date] * 5)
