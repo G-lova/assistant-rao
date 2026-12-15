@@ -43,5 +43,33 @@ class RatingExcludedStatusTest(unittest.TestCase):
                     m.apply_excluded_status(self.sql, bad)
 
 
+class SelectionExcludedStatusTest(unittest.TestCase):
+    """При подборе исключённые экспертизы не идут в критерии, отказы и нагрузку; блокировка за 7 дней — идут."""
+
+    def setUp(self):
+        """Текст запроса подбора."""
+        with open(os.path.join(ROOT, "queries", "experts_for_expertise.sql"), encoding="utf-8") as f:
+            self.sql = f.read()
+
+    def test_filter_places(self):
+        """Фильтр в основном соединении, в declines_since_start (2) и в expert_requests (2); не в recent_declines."""
+        self.assertEqual(self.sql.count("(e.status IS NULL OR e.status <> {{EXCLUDED_STATUS}})"), 3)
+        self.assertEqual(self.sql.count("(e1.status IS NULL OR e1.status <> {{EXCLUDED_STATUS}})"), 2)
+        self.assertIn("ON e.id = ee.expertise_id AND e.deleted_at IS NULL AND (e.status IS NULL OR e.status <> "
+                      "{{EXCLUDED_STATUS}})", self.sql)
+        recent = self.sql[self.sql.index("recent_declines AS ("):self.sql.index("expert_decline_counts AS (")]
+        self.assertNotIn("{{EXCLUDED_STATUS}}", recent)
+        start = self.sql.index("declines_since_start AS (")
+        cte = self.sql[start:self.sql.index("blocked_experts AS (", start)]
+        self.assertEqual(cte.count("{{EXCLUDED_STATUS}}"), 2)
+
+    def test_both_placeholders_applied(self):
+        """После подстановок в запросе не остаётся плейсхолдеров, число привязок прежнее."""
+        with stubbed_import("search_experts.pipeline") as m:
+            out = m.apply_excluded_status(m.apply_rating_start(self.sql))
+            self.assertNotIn("{{", out)
+            self.assertEqual(out.count("?"), self.sql.count("?"))
+
+
 if __name__ == "__main__":
     unittest.main()

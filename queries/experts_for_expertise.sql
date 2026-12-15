@@ -328,7 +328,7 @@ declines_since_start AS (
                 expert_id VARCHAR(50) PATH '$'
             )
         ) AS jt
-        WHERE e.deleted_at IS NULL
+        WHERE e.deleted_at IS NULL AND (e.status IS NULL OR e.status <> {{EXCLUDED_STATUS}})
           AND JSON_TYPE(e.declineExperts) = 'OBJECT'
           AND STR_TO_DATE(JSON_UNQUOTE(JSON_EXTRACT(e.declineExperts, CONCAT('$."', jt.expert_id, '"'))), '%Y-%m-%d %H:%i:%s') >= '{{RATING_START}}'
         UNION ALL
@@ -342,7 +342,7 @@ declines_since_start AS (
                 expert_id INT PATH '$'
             )
         ) AS jt
-        WHERE e.deleted_at IS NULL
+        WHERE e.deleted_at IS NULL AND (e.status IS NULL OR e.status <> {{EXCLUDED_STATUS}})
           AND JSON_TYPE(e.declineExperts) = 'ARRAY'
           AND e.dateStatus2 >= '{{RATING_START}}'
     ) d
@@ -503,7 +503,7 @@ blocked_experts AS (
 		(
             SELECT COUNT(*)
             FROM expertises e1
-            WHERE u.id MEMBER OF(e1.experts) AND e1.deleted_at IS NULL
+            WHERE u.id MEMBER OF(e1.experts) AND e1.deleted_at IS NULL AND (e1.status IS NULL OR e1.status <> {{EXCLUDED_STATUS}})
         )
         +
         (
@@ -512,7 +512,7 @@ blocked_experts AS (
             JOIN expertises e1
             ON e1.id = ee1.expertise_id
             WHERE ee1.expert_id = u.id
-            AND ee1.group_formed_at IS NULL AND ee1.deleted_at IS NULL AND e1.deleted_at IS NULL
+            AND ee1.group_formed_at IS NULL AND ee1.deleted_at IS NULL AND e1.deleted_at IS NULL AND (e1.status IS NULL OR e1.status <> {{EXCLUDED_STATUS}})
         ) AS expert_requests,
 		ROUND(AVG(CASE 
 			WHEN ee.uploadExpertDate >= '{{RATING_START}}'
@@ -542,7 +542,7 @@ blocked_experts AS (
 	LEFT JOIN (
 		expertise_experts ee
 		INNER JOIN expertises e
-		ON e.id = ee.expertise_id AND e.deleted_at IS NULL
+		ON e.id = ee.expertise_id AND e.deleted_at IS NULL AND (e.status IS NULL OR e.status <> {{EXCLUDED_STATUS}})
 	)
 	ON u.id = ee.expert_id 
 	LEFT JOIN training t

@@ -52,12 +52,17 @@ def apply_rating_start(sql: str, start: Optional[str] = None) -> str:
 
 
 def apply_excluded_status(sql: str, status: Optional[int] = None) -> str:
-    """Подставляет в SQL рейтинга код статуса «Исключена из работы» (``{{EXCLUDED_STATUS}}``).
+    """Подставляет в SQL рейтинга и подбора код статуса «Исключена из работы» (``{{EXCLUDED_STATUS}}``).
 
     Экспертизы с этим статусом (доработка № 48 платформы экспертиз, ``settings.EXPERTISE_STATUS_EXCLUDED`` = 9)
     отсекаются в соединении ``expertise_experts`` с ``expertises``, поэтому из рейтинга выпадают вместе со всем,
     что по ним посчитано: работы, принятые, повторные загрузки, просрочки и критерии 4–5 (оценки). Фильтр — по
     текущему статусу, так что исключение обратимо: экспертиза, которой вернули прежний статус, снова учитывается.
+
+    В подборе (``experts_for_expertise.sql``) фильтр стоит там же, а ещё в отказах с начала периода
+    (``declines_since_start``) и в заявках эксперта (``expert_requests``): исключённая экспертиза не идёт ни в
+    критерии, ни в отказы, ни в нагрузку. Блокировка за отказы последних 7 дней (``recent_declines``) статус не
+    смотрит — как и удаление экспертизы, исключение не отменяет того, что эксперт отказывался.
 
     Код подставляется в текст запроса, а не привязкой: число привязок (``?``) у запроса остаётся прежним.
 
@@ -511,7 +516,8 @@ class ScoringPipeline:
 
         try:
             # Загрузка SQL запроса
-            sql_query = apply_rating_start(await load_sql_query_async(sql_file_path))
+            # начало периода показателей и код статуса «Исключена из работы» (такие экспертизы не учитываются)
+            sql_query = apply_excluded_status(apply_rating_start(await load_sql_query_async(sql_file_path)))
             
             # Получение данных
             df = await self.data_fetcher.fetch_async_expertise_data(sql_query, bindings=[expertise_id] * 4)
