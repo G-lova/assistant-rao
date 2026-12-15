@@ -3,3 +3,4 @@
 SELECT c.id
 FROM risk_monitoring_contracts c
 WHERE c.id IN ({ids})
+  AND c.deleted_at IS NULL   -- мягко удалённые тоже не в счёт: дашборд их не показывает

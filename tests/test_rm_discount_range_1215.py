@@ -89,5 +89,16 @@ class DeletedCardsTest(unittest.TestCase):
         self.assertIsNone(asyncio.run(fn(Broken(), {1, 2})))
 
 
+class CoverFragmentTest(unittest.TestCase):
+    """У доказательства BEH-005 есть строка fragment — панель риска покажет её как цитату (15.12.2026)."""
+
+    def test_fragment(self):
+        r = collusion.cover_risk({"admitted": 3, "drop_pct": 0.4, "gap_pct": 0.1, "silent": 0, "level": 0.5},
+                                 {"xml_id": 7, "protocol_at": "2026-11-01", "items": [{"price": 1}]})
+        ev = r["evidence"][0]
+        self.assertEqual(ev["fragment"], "допущено 3, снижение 0,40 %, разрыв 0,10 %")
+        self.assertEqual(ev["bids"], [{"price": 1}])
+
+
 if __name__ == "__main__":
     unittest.main()
