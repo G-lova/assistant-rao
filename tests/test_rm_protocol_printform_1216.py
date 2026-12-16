@@ -55,9 +55,10 @@ class PassportTest(unittest.TestCase):
         self.assertEqual([(f["context"], f["value"], f["kind"]) for f in raw["finances"]],
                          [("Ценовое предложение, заявка № 222, место 1", 100000.0, "offer_price"),
                           ("Ценовое предложение, заявка № 173, место 2", 120000.5, "offer_price")])
-        # «Где в документе» — раздел печатной формы и ключ XML
+        # «Где в документе» — только раздел печатной формы; ключ XML — отдельно
         self.assertEqual(raw["finances"][0]["evidence"]["section"],
-                         "Сведения о поданных ценовых предложениях участника закупки · XML: "
+                         "Сведения о поданных ценовых предложениях участника закупки")
+        self.assertEqual(raw["finances"][0]["evidence"]["xml_path"],
                          "protocolInfo/applicationsInfo/applicationInfo[appNumber=222]/priceOffer/price")
         self.assertEqual(raw["dates"][0]["evidence"]["xml_path"], "commonInfo/publishDTInEIS")
         self.assertIn("Окончание подачи ценовых предложений", [d["context"] for d in raw["dates"]])

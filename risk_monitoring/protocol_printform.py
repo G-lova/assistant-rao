@@ -17,8 +17,8 @@
   :func:`collusion.extract_bids`).
 
 Формат результата — как у :func:`printform_passport.build` и :func:`contract_printform.build`, поэтому дашборду
-менять ничего не нужно. «Где в документе» (``evidence.section``) — раздел печатной формы и ключ XML, откуда взято
-значение (``evidence.xml_path`` — тот же ключ отдельно). ФИО членов комиссии из XML в паспорт не попадают.
+менять ничего не нужно. «Где в документе» (``evidence.section``) — раздел печатной формы; ключ XML, откуда взято
+значение, — в ``evidence.xml_path``. ФИО членов комиссии из XML в паспорт не попадают.
 
 Чистые функции — тесты ``tests/test_rm_protocol_printform_1216.py``.
 """
@@ -28,8 +28,8 @@ from risk_monitoring import collusion
 
 SECTION = "XML ЕИС"
 # Версия паспорта: выше сохранённой — пересборка без модели (2 — участники без предложения, НМЦК и снижение,
-# раздел печатной формы и ключ XML в «Где в документе», 16.12.2026)
-PASSPORT_VERSION = 2
+# раздел печатной формы и ключ XML в «Где в документе»; 3 — в «Где в документе» только раздел, 16.12.2026)
+PASSPORT_VERSION = 3
 SUBJECT_MAX_CHARS = 2000
 # Названия протоколов по тегу XML (как в шапке печатной формы); иначе — из типа печатной формы
 TITLES = (
@@ -77,11 +77,11 @@ def _ev(label: str, value: Any, section: str = SECTION, path: Optional[str] = No
         path: Ключ XML (``commonInfo/publishDTInEIS`` …); ``None`` — значение не из XML протокола.
 
     Returns:
-        Dict[str, Any]: ``fragment``, ``section`` («Раздел · XML: ключ» — колонка «Где в документе»), ``page``,
-        ``confidence``, ``xml_path``.
+        Dict[str, Any]: ``fragment``, ``section`` (раздел печатной формы — колонка «Где в документе»), ``page``,
+        ``confidence``, ``xml_path`` (ключ XML отдельно, на экран не выводится; 16.12.2026 — в «Где в документе»
+        оставлен только раздел).
     """
-    where = f"{section} · XML: {path}" if path else section
-    return {"fragment": f"{label} {value}"[:300], "section": where, "page": None, "confidence": 1.0,
+    return {"fragment": f"{label} {value}"[:300], "section": section, "page": None, "confidence": 1.0,
             "xml_path": path}
 
 
