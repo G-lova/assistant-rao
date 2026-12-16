@@ -82,7 +82,7 @@ class EgrulCheckTest(unittest.TestCase):
         out, calls = self._run(repo, client, ["7700000001"])
         self.assertEqual((out["updated"], out["orgs_queued"]), (1, 2))
         self.assertEqual(calls[0].kwargs["args"][0], [10, 20])
-        self.assertFalse(calls[0].kwargs["kwargs"]["use_llm"])
+        self.assertTrue(calls[0].kwargs["kwargs"]["use_llm"])   # резюме — моделью, не шаблоном
 
     def test_error_keeps_good_extract(self):
         """CAPTCHA при обновлении не затирает выписку, полученную раньше; пересчёта нет — нового разбора нет."""

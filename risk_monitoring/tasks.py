@@ -1954,10 +1954,11 @@ async def egrul_check(environment: str, inns: Optional[List[str]] = None, force:
             ids = egrul.dependents(orgs, updated)
             chunk = max(1, int(getattr(settings, "EGRUL_RECALC_CHUNK", 200)))
             for i in range(0, len(ids), chunk):
-                # пересчёт без модели: меняются блок ЕГРЮЛ, связи и риски на калибровке; резюме — ежедневным прогоном
+                # меняются блок ЕГРЮЛ, связи и риски на калибровке; резюме — моделью (EGRUL_RECALC_USE_LLM), иначе
+                # шаблон заменил бы резюме, написанное моделью
                 rm_analyze_orgs_task.apply_async(
                     args=[ids[i:i + chunk], environment],
-                    kwargs={"use_llm": bool(getattr(settings, "EGRUL_RECALC_USE_LLM", False))},
+                    kwargs={"use_llm": bool(getattr(settings, "EGRUL_RECALC_USE_LLM", True))},
                     queue="risk_monitoring")
             out["orgs_queued"] = len(ids)
             if ids:
