@@ -46,7 +46,8 @@ from configs.llm_resilience import ModelUnavailable
 from configs.resources import read_text
 from configs import settings
 from risk_monitoring import (boilerplate, contract_printform, doc_kind, file_versions, norms, passport, pdf_text,
-                            printform_passport, risk_catalog, rm_sql, text_quality, version_diff, xml_events)
+                             printform_passport, protocol_printform, risk_catalog, rm_sql, text_quality,
+                             version_diff, xml_events)
 from risk_monitoring import progress
 from risk_monitoring.llm_json import prompt_version as _hash_version
 
@@ -713,6 +714,7 @@ class AIFileAnalyzer:
         """Причина пересборки сохранённого результата файла без модели (или ``None``).
 
         * паспорт печатной формы контракта собран по тексту, а файл связан с XML — пересборка по XML;
+        * паспорт печатной формы протокола собран не по XML (моделью или по тексту) — пересборка по XML протокола;
         * результат печатной формы с раздутыми полями (HTTP 413 при записи).
 
         Args:
@@ -727,6 +729,8 @@ class AIFileAnalyzer:
         ai = stored.get("ai_analysis")
         if contract_printform.is_stale(ai, row):
             return "сохранённый паспорт печатной формы контракта собран по тексту — пересборка по XML"
+        if protocol_printform.is_stale(ai, row):
+            return "сохранённый паспорт печатной формы протокола собран не по XML — пересборка по XML протокола"
         if printform_passport.is_runaway(ai):
             return "сохранённый результат печатной формы с раздутыми полями — пересборка"
         return None
@@ -952,15 +956,26 @@ class AIFileAnalyzer:
         lite = False   # паспорт без модели (документ исполнения, RM_LITE_EXECUTION_DOCS)
         if print_kind:
             mode = "print_form"
-            xml_body = await self._owner_xml_body(row) if print_kind.get("group") == "contract" else None
-            if contract_printform.is_contract_xml(xml_body):
+            group = print_kind.get("group")
+            xml_body = await self._owner_xml_body(row) if group in ("contract", "protocol") else None
+            ptag = print_kind.get("xml_tag") or row.get("source_xml_tag") or row.get("xml_source_type")
+            if group == "contract" and contract_printform.is_contract_xml(xml_body):
                 # печатная форма контракта построена из XML контракта — данные берём из XML (полностью и
                 # без «убегания» значений, как при разборе текста правилами извещения); товарных знаков не ищем
                 extraction, profile = contract_printform.build(xml_body, print_kind, row)
                 candidates = []
                 progress.note("паспорт печатной формы контракта — из XML контракта")
+            elif group == "protocol" and protocol_printform.is_protocol_xml(ptag, xml_body):
+                # печатная форма протокола — заявки, цены, допуск и места из XML протокола (16.12.2026): по тексту
+                # PDF их не извлекали; тот же разбор, что у блока «Заявки» карточки закупки
+                extraction, profile = protocol_printform.build(str(ptag), xml_body, print_kind, row)
+                candidates = []
+                progress.note("паспорт печатной формы протокола — из XML протокола")
             else:
                 extraction, profile, candidates = printform_passport.build(text, print_kind, row)
+                if group == "protocol" and isinstance(extraction.get("raw_data"), dict):
+                    # XML протокола нет или в нём нет заявок — паспорт по тексту; повторно не пересобирать
+                    extraction["raw_data"]["protocol_xml"] = False
             type_info = {"detected_type": print_kind["detected_type"], "confidence": 1.0, "issues": [],
                          "key_indicators": [], "type_source": "print_form", "print_form": print_kind}
             type_decode = print_kind["type_decode"]
