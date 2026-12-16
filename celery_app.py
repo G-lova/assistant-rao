@@ -174,6 +174,12 @@ celery_app.conf.update(
             'options': {'queue': 'risk_monitoring'},
         },
         # Незавершённые ежедневные прогоны (partial / failed / оборванные) доделываются в тот же день
+        # ночная дозагрузка за вчерашнюю дату: POST /daily с refresh = true (16.12.2026)
+        'rm-daily-refresh': {
+            'task': 'rm_daily_refresh_task',
+            'schedule': crontab(hour=settings.DAILY_REFRESH_HOUR, minute=settings.DAILY_REFRESH_MINUTE),
+            'options': {'queue': 'risk_monitoring'},
+        },
         'rm-daily-resume': {
             'task': 'rm_daily_resume_task',
             'schedule': crontab(minute=f"*/{settings.DAILY_RESUME_EVERY_MIN}"),
@@ -205,6 +211,12 @@ celery_app.conf.update(
             'options': {'queue': 'risk_monitoring', 'expires': beat_expires(settings.RM_RULES_RECALC_EVERY_MIN)},
         },
         # История оценки на даты: ряды закупок, пересчитанных за сутки (новые и опоздавшие документы), 30.11.2026
+        # выписки ЕГРЮЛ по кандидатам и пересчёт зависимых организаций (16.12.2026); окружение — установки
+        'rm-egrul-nightly': {
+            'task': 'rm_egrul_nightly_task',
+            'schedule': crontab(hour=settings.EGRUL_NIGHTLY_HOUR, minute=settings.EGRUL_NIGHTLY_MINUTE),
+            'options': {'queue': 'risk_monitoring'},
+        },
         'rm-history-refresh': {
             'task': 'rm_history_refresh_task',
             'schedule': crontab(hour=settings.RM_HISTORY_REFRESH_HOUR, minute=settings.RM_HISTORY_REFRESH_MINUTE),

@@ -87,6 +87,9 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(p["founders"][0]["share_pct"], 50.0)
         self.assertEqual(p["founders"][1]["name"], 'ОБЩЕСТВО С ОГРАНИЧЕННОЙ ОТВЕТСТВЕННОСТЬЮ "БЕТА"')
         self.assertFalse(p["founders"][1]["public"])
+        # пометка физлица (16.12.2026): ФИО → person, организация → нет
+        self.assertEqual([f["person"] for f in p["founders"]], [True, False])
+        self.assertEqual(p["parser"], egrul.PARSER_VERSION)
         self.assertEqual(p["address"], "123456, Г.МОСКВА, УЛ. ЛЕСНАЯ, Д. 1, ПОМЕЩ. 5")   # без e-mail
         self.assertEqual(p["address_key"], "г москва ул лесная д 1")                       # без индекса и помещения
         self.assertEqual(p["okved_main"], "46.69 Торговля оптовая прочими машинами и оборудованием")
@@ -106,7 +109,7 @@ class ParseTest(unittest.TestCase):
 """
         p = egrul.parse_extract(text)
         self.assertEqual(p["founders"], [{"name": "Российская Федерация", "inn": None, "share_pct": None,
-                                          "public": True}])
+                                          "public": True, "person": False}])
         other = {**_prof([("Российская Федерация", None)]), "founders": p["founders"]}
         self.assertEqual(egrul.link({**p, "inn": "1"}, {**other, "inn": "2"}), [])
 
@@ -156,8 +159,8 @@ class LinksTest(unittest.TestCase):
     def test_is_due(self):
         now = datetime(2026, 12, 10, tzinfo=timezone.utc)
         self.assertTrue(egrul.is_due(None, 90, now))
-        self.assertFalse(egrul.is_due({"requested_at": now - timedelta(days=10)}, 90, now))
-        self.assertTrue(egrul.is_due({"requested_at": now - timedelta(days=91)}, 90, now))
+        self.assertFalse(egrul.is_due({"extract_id": 1, "requested_at": now - timedelta(days=10)}, 90, now))
+        self.assertTrue(egrul.is_due({"extract_id": 1, "requested_at": now - timedelta(days=91)}, 90, now))
 
 
 class CandidatesTest(unittest.TestCase):
@@ -257,10 +260,96 @@ class NewerAvailableTest(unittest.TestCase):
 
         self.assertFalse(eg.newer_available({"extract_id": 4}, None))
         self.assertTrue(eg.newer_available(None, {"id": 4}))
-        self.assertFalse(eg.newer_available({"extract_id": 4, "profile": {"parsed": True}}, {"id": 4}))
+        self.assertFalse(eg.newer_available({"extract_id": 4, "profile": {"parsed": True,
+                                                                          "parser": eg.PARSER_VERSION}}, {"id": 4}))
         self.assertTrue(eg.newer_available({"extract_id": 1, "profile": {"parsed": False}}, {"id": 4}))
         self.assertTrue(eg.newer_available({"extract_id": 1, "profile": {"parsed": True}}, {"id": 4}))
         self.assertFalse(eg.newer_available({"extract_id": 5, "profile": {"parsed": True}}, {"id": 4}))
+        # та же выписка, разобранная старой версией, — разобрать заново; текущей версией — нет
+        self.assertTrue(eg.newer_available({"extract_id": 4, "profile": {"parsed": True}}, {"id": 4}))
+        self.assertFalse(eg.newer_available({"extract_id": 4, "profile": {"parsed": True,
+                                                                          "parser": eg.PARSER_VERSION}}, {"id": 4}))
+        self.assertFalse(eg.newer_available({"extract_id": 4, "profile": {"parsed": False}}, {"id": 4}))
+
+
+class PersonMaskTest(unittest.TestCase):
+    """ФИО и ИНН физлиц не попадают в связи, текст связи и описание риска (16.12.2026, ответ 4б по ТЗ)."""
+
+    def test_mask(self):
+        from risk_monitoring import egrul as eg
+
+        # обезличенные данные: физлицо-учредитель и руководитель, учредитель-организация, общий адрес
+        a = {"inn": "7700000001", "address_key": "г москва ул тестовая д 1",
+             "director": {"fio": "ТЕСТОВ ТЕСТ ТЕСТОВИЧ", "inn": "770000000011"},
+             "founders": [{"inn": "770000000022", "name": "ПРИМЕРОВ П П", "public": False},
+                          {"inn": "7700000099", "name": "ООО ХОЛДИНГ", "public": False}]}
+        b = {"inn": "7700000002", "address_key": "г москва ул тестовая д 1",
+             "director": {"fio": "ТЕСТОВ ТЕСТ ТЕСТОВИЧ", "inn": "770000000011"},
+             "founders": [{"inn": "770000000022", "name": "ПРИМЕРОВ П П", "public": False},
+                          {"inn": "7700000099", "name": "ООО ХОЛДИНГ", "public": False}]}
+        found = eg.link(a, b)
+        text = repr(found) + eg.links(["7700000001", "7700000002"],
+                                      {"7700000001": a, "7700000002": b})[0]["text"]
+        for pd in ("ТЕСТОВ", "ПРИМЕРОВ", "770000000011", "770000000022"):
+            self.assertNotIn(pd, text)
+        kinds = {(x["kind"], x["value"]) for x in found}
+        self.assertIn(("common_founder", "7700000099"), kinds)        # организация остаётся
+        self.assertIn(("common_founder", eg.PERSON_LABEL), kinds)
+        self.assertIn(("common_director", eg.PERSON_LABEL), kinds)
+        self.assertIn(("common_address", "г москва ул тестовая д 1"), kinds)
+        self.assertEqual(len(found), len(kinds))                       # повторы после замены схлопнуты
+        self.assertTrue(eg.strong([{"links": found}]))
+        # пометка person из разбора важнее догадки по ИНН: иностранная организация без ИНН — не физлицо
+        c = {"inn": "7700000003", "founders": [{"inn": None, "name": "FOREIGN LTD", "public": False, "person": False}]}
+        d = {"inn": "7700000004", "founders": [{"inn": None, "name": "FOREIGN LTD", "public": False, "person": False}]}
+        self.assertEqual(eg.link(c, d), [{"kind": "common_founder", "value": "FOREIGN LTD"}])
+
+
+class RetryDueTest(unittest.TestCase):
+    """Неудачный запрос выписки повторяется через EGRUL_RETRY_DAYS, а не через 90 дней (16.12.2026)."""
+
+    def test_retry(self):
+        from datetime import datetime, timezone
+        from risk_monitoring import egrul as eg
+
+        now = datetime(2026, 12, 16, tzinfo=timezone.utc)
+        failed = {"extract_id": None, "requested_at": datetime(2026, 12, 14, tzinfo=timezone.utc), "error": "401"}
+        ok = {"extract_id": 9, "requested_at": datetime(2026, 12, 14, tzinfo=timezone.utc)}
+        self.assertTrue(eg.is_due(failed, 90, now=now))
+        self.assertFalse(eg.is_due(failed, 90, now=now, retry_days=3))
+        self.assertFalse(eg.is_due(ok, 90, now=now))
+
+
+class DependentsTest(unittest.TestCase):
+    """Какие организации пересчитать после новых выписок (16.12.2026)."""
+
+    def test_dependents(self):
+        from risk_monitoring import egrul as eg
+
+        orgs = [
+            (1, {"organisation": {"inn": "7700000001"}}),                                   # сама организация
+            (2, {"organisation": {"inn": "7700000002"},                                      # заказчик ротации
+                 "customer": {"collusion": {"rotation": [{"winners": [{"inn": "7700000001"}]}]}}}),
+            (3, {"organisation": {"inn": "7700000003"},                                      # крупнейший поставщик
+                 "customer": {"top_suppliers": [{"inn": "7700000001"}]}}),
+            (4, {"organisation": {"inn": "7700000004"},                                      # пара «уклонился»
+                 "supplier": {"collusion": {"evasion_pairs": [{"evaded_inn": "7700000001"}]}}}),
+            (5, {"organisation": {"inn": "7700000005"}, "customer": {"top_suppliers": [{}]}}),  # не связана
+            (6, None),
+        ]
+        self.assertEqual(eg.dependents(orgs, ["7700000001"]), [1, 2, 3, 4])
+        self.assertEqual(eg.dependents(orgs, []), [])
+
+
+class SettingsTest(unittest.TestCase):
+    """Ночная задача ЕГРЮЛ — до ежедневного прогона, с небольшим лимитом (CAPTCHA ФНС)."""
+
+    def test_nightly(self):
+        from configs import settings
+
+        self.assertLess(settings.EGRUL_NIGHTLY_HOUR, 5)
+        self.assertLessEqual(settings.EGRUL_NIGHTLY_LIMIT, 50)
+        self.assertTrue(settings.EGRUL_RECALC_ORGS)
 
 
 if __name__ == "__main__":

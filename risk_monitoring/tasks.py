@@ -1,7 +1,7 @@
 """Celery-задачи риск-мониторинга (очередь ``risk_monitoring``, отдельный воркер)."""
 import asyncio
 import contextlib
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from celery_app import celery_app
 from configs.logger import get_logger
@@ -1614,6 +1614,46 @@ def rm_daily_watchdog_task(self) -> Dict[str, Any]:
     return {k: v for k, v in out.items() if k != "summary"} if isinstance(out, dict) else out
 
 
+def refresh_date(now: Optional[Any] = None, days_back: int = 1) -> str:
+    """Дата ночной дозагрузки: ``days_back`` дней назад по московскому времени (расписание — по Москве).
+
+    Args:
+        now: Текущее время (для тестов); ``None`` — сейчас.
+        days_back: Сколько дней назад.
+
+    Returns:
+        str: ``ГГГГ-ММ-ДД``.
+    """
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    msk = ZoneInfo("Europe/Moscow")
+    now = now.astimezone(msk) if now is not None else datetime.now(msk)
+    return (now.date() - timedelta(days=int(days_back))).isoformat()
+
+
+@celery_app.task(bind=True, name="rm_daily_refresh_task", soft_time_limit=120, time_limit=180)
+def rm_daily_refresh_task(self) -> Dict[str, Any]:
+    """Ночная дозагрузка (16.12.2026): ставит ``rm_daily_task`` за вчерашнюю дату с ``refresh = True`` — то же, что
+    ``POST /risk-monitoring/daily {"date": <вчера>, "refresh": true}`` для окружения установки (``DAILY_ENVIRONMENT``).
+
+    Идущий прогон за эту дату второй раз не запустится (защита ``_daily_run``); продолжения при сбое — обычные.
+
+    Returns:
+        Dict[str, Any]: ``queued`` (id задачи) и ``date`` или ``skipped`` (причина).
+    """
+    from configs import settings
+
+    if not getattr(settings, "DAILY_REFRESH_ENABLED", False):
+        return {"skipped": "DAILY_REFRESH_ENABLED = False"}
+    day = refresh_date(days_back=int(getattr(settings, "DAILY_REFRESH_DAYS_BACK", 1)))
+    env = settings.DAILY_ENVIRONMENT
+    task = rm_daily_task.apply_async(args=[env, day], kwargs={"refresh": True, "push": settings.DAILY_PUSH},
+                                     queue="risk_monitoring")
+    logger.info(f"Ночная дозагрузка за {day} ({env}): rm_daily_task[{task.id}]")
+    return {"queued": task.id, "date": day, "env": env}
+
+
 async def _run_alive(env: str, export_date: str) -> bool:
     """Идёт ли прогон за дату: блокировку ``rm_daily:<env>:<дата>`` держит живой процесс.
 
@@ -1829,7 +1869,7 @@ EGRUL_RUN_KIND = "egrul_run"   # ai_rm_results: ход последнего пр
 
 
 async def egrul_check(environment: str, inns: Optional[List[str]] = None, force: bool = False,
-                      limit: Optional[int] = None) -> Dict[str, Any]:
+                      limit: Optional[int] = None, recalc_orgs: Optional[bool] = None) -> Dict[str, Any]:
     """Прогон выписок ЕГРЮЛ: запрос в ФНС через API внешней системы, разбор PDF, запись во внутреннюю БД
     (``rm_egrul``) и разбора — в ``egrul_extracts.ai_analysis`` внешней системы.
 
@@ -1838,11 +1878,14 @@ async def egrul_check(environment: str, inns: Optional[List[str]] = None, force:
         inns: ИНН для проверки; ``None`` — кандидаты из профилей организаций (:func:`egrul.candidates`).
         force: Запросить и свежие выписки (моложе ``EGRUL_REFRESH_DAYS``).
         limit: Не больше выписок (по умолчанию ``EGRUL_MAX_PER_RUN``).
+        recalc_orgs: Поставить в очередь пересчёт организаций, зависящих от новых выписок (:func:`egrul.dependents`);
+            ``None`` — по ``EGRUL_RECALC_ORGS`` (16.12.2026).
 
     Returns:
         Dict[str, Any]: ``candidates``, ``requested`` (новых запросов в ФНС), ``reused`` (взята уже сохранённая во
         внешней системе выписка), ``fresh`` (пропущено: разбор свежий), ``not_found``,
-        ``errors``, ``stopped`` (ФНС ограничила запросы — прогон прерван), ``inns`` (запрошенные).
+        ``errors``, ``stopped`` (ФНС ограничила запросы — прогон прерван), ``inns`` (запрошенные),
+        ``updated`` (ИНН с новым разбором), ``orgs_queued`` (организаций в очереди на пересчёт).
     """
     import asyncio as _asyncio
 
@@ -1857,16 +1900,20 @@ async def egrul_check(environment: str, inns: Optional[List[str]] = None, force:
         return {"status": "disabled", "env": env}
     out: Dict[str, Any] = {"candidates": 0, "requested": 0, "fresh": 0, "not_found": 0, "errors": 0,
                            "stopped": None, "inns": []}
+    recalc = bool(getattr(settings, "EGRUL_RECALC_ORGS", True)) if recalc_orgs is None else bool(recalc_orgs)
     async with HTTPClientManager(timeout=float(settings.EGRUL_TIMEOUT_SEC) + 15) as mgr, AIRepo() as repo:
-        if inns is None:
-            orgs, after = [], 0
+        # профили организаций (внутренняя БД): кандидаты на выписку и зависимые организации для пересчёта
+        orgs: List[Tuple[int, Dict[str, Any]]] = []
+        if inns is None or recalc:
+            after = 0
             while True:
                 page = await repo.list_rm_page(env, "organisation", after, 500)
                 if not page:
                     break
-                orgs += [r.get("ai_analysis") or {} for r in page]
+                orgs += [(int(r["external_id"]), r.get("ai_analysis") or {}) for r in page]
                 after = int(page[-1]["external_id"])
-            todo = egrul.candidates(orgs)
+        if inns is None:
+            todo = egrul.candidates([ai for _, ai in orgs])
         else:
             todo = [(str(i).strip(), "по запросу") for i in inns if egrul.UL_INN_RE.match(str(i).strip())]
         out["candidates"] = len(todo)
@@ -1882,13 +1929,15 @@ async def egrul_check(environment: str, inns: Optional[List[str]] = None, force:
             except Exception as e:  # noqa: BLE001 — без этого запроса просто запросим в ФНС
                 logger.warning(f"ЕГРЮЛ: сохранённые выписки не прочитаны: {type(e).__name__}: {e}")
         out["reused"] = 0
+        updated: List[str] = []
         cap = int(limit or settings.EGRUL_MAX_PER_RUN)
         for inn, why in todo:
             if out["requested"] >= cap:
                 break
             # свежая у нас — пропуск, если только во внешней системе не появилась новая (запрошенная через сайт):
             # её разбираем без запроса в ФНС
-            if not force and not egrul.is_due(stored.get(inn), int(settings.EGRUL_REFRESH_DAYS)) \
+            if not force and not egrul.is_due(stored.get(inn), int(settings.EGRUL_REFRESH_DAYS),
+                                                retry_days=int(getattr(settings, "EGRUL_RETRY_DAYS", 1))) \
                     and not egrul.newer_available(stored.get(inn), existing.get(inn)):
                 out["fresh"] += 1
                 continue
@@ -1911,6 +1960,7 @@ async def egrul_check(environment: str, inns: Optional[List[str]] = None, force:
                 prof = egrul.parse_extract(text, data.get("source_data"))
                 prof["reason"] = why
                 await repo.save_egrul(env, inn, int(data["id"]), doc.get("sha256"), data.get("name"), prof, None)
+                updated.append(inn)
                 try:
                     await client.push_analysis(api, int(data["id"]), {
                         "summary": egrul.summary(prof, data.get("name")), "profile": prof,
@@ -1923,7 +1973,12 @@ async def egrul_check(environment: str, inns: Optional[List[str]] = None, force:
                     out["not_found"] += 1
                 else:
                     out["errors"] += 1
-                await repo.save_egrul(env, inn, None, None, None, None, str(e)[:500])
+                # ошибка не затирает выписку, полученную раньше (CAPTCHA при обновлении и т. п., 16.12.2026):
+                # строка с ошибкой пишется, только если хорошей выписки по ИНН у нас нет
+                if (stored.get(inn) or {}).get("extract_id") is None:
+                    await repo.save_egrul(env, inn, None, None, None, None, str(e)[:500])
+                else:
+                    logger.warning(f"ЕГРЮЛ {inn}: обновить не удалось, остаётся прежняя выписка: {e}")
                 if e.stop:
                     out["stopped"] = str(e)[:300]
                     logger.warning(f"ЕГРЮЛ: ФНС ограничила запросы, прогон прерван: {e}")
@@ -1933,6 +1988,21 @@ async def egrul_check(environment: str, inns: Optional[List[str]] = None, force:
                 logger.warning(f"ЕГРЮЛ {inn}: {type(e).__name__}: {e}")
             if asked:
                 await _asyncio.sleep(float(settings.EGRUL_PAUSE_SEC))
+        out["updated"] = len(updated)
+        out["orgs_queued"] = 0
+        if recalc and updated:
+            ids = egrul.dependents(orgs, updated)
+            chunk = max(1, int(getattr(settings, "EGRUL_RECALC_CHUNK", 200)))
+            for i in range(0, len(ids), chunk):
+                # меняются блок ЕГРЮЛ, связи и риски на калибровке; резюме — моделью (EGRUL_RECALC_USE_LLM), иначе
+                # шаблон заменил бы резюме, написанное моделью
+                rm_analyze_orgs_task.apply_async(
+                    args=[ids[i:i + chunk], environment],
+                    kwargs={"use_llm": bool(getattr(settings, "EGRUL_RECALC_USE_LLM", True))},
+                    queue="risk_monitoring")
+            out["orgs_queued"] = len(ids)
+            if ids:
+                logger.info(f"ЕГРЮЛ: новых разборов {len(updated)}, в очереди пересчёт организаций: {len(ids)}")
         await repo.save_rm_result(env, EGRUL_RUN_KIND, 0, {**out, "finished_at": _now_iso()}, False)
     return out
 
@@ -1968,6 +2038,29 @@ async def _egrul_existing(mgr: Any, env: str, inns: List[str], days: int) -> Dic
 
 @celery_app.task(bind=True, name="rm_egrul_task", soft_time_limit=21000, time_limit=21600)
 def rm_egrul_task(self, environment: str, inns: Optional[List[str]] = None, force: bool = False,
-                  limit: Optional[int] = None) -> Dict[str, Any]:
-    """Фоновый прогон выписок ЕГРЮЛ (:func:`egrul_check`). Связи появятся в профилях после пересчёта организаций."""
-    return asyncio.run(_pulsed(egrul_check(environment, inns, force, limit), self.name, self.request.id))
+                  limit: Optional[int] = None, recalc_orgs: Optional[bool] = None) -> Dict[str, Any]:
+    """Фоновый прогон выписок ЕГРЮЛ (:func:`egrul_check`); затем — пересчёт зависимых организаций
+    (``EGRUL_RECALC_ORGS``), после него связи видны в профилях."""
+    return asyncio.run(_pulsed(egrul_check(environment, inns, force, limit, recalc_orgs), self.name,
+                               self.request.id))
+
+
+@celery_app.task(bind=True, name="rm_egrul_nightly_task", soft_time_limit=300, time_limit=360)
+def rm_egrul_nightly_task(self) -> Dict[str, Any]:
+    """Ночная задача ЕГРЮЛ (16.12.2026): для окружения установки, если оно в ``EGRUL_ENVS``, ставит прогон по
+    кандидатам из профилей организаций — не больше ``EGRUL_NIGHTLY_LIMIT`` выписок, затем пересчёт зависимых
+    организаций. Без этой задачи выписки появлялись только по ручному ``POST /egrul/check``.
+
+    Returns:
+        Dict[str, Any]: ``queued`` (id задачи) или ``skipped`` (причина).
+    """
+    from configs import settings
+
+    if not getattr(settings, "EGRUL_NIGHTLY_ENABLED", False):
+        return {"skipped": "EGRUL_NIGHTLY_ENABLED = False"}
+    env = str(getattr(settings, "DAILY_ENVIRONMENT", "") or "").lower()
+    if env not in tuple(getattr(settings, "EGRUL_ENVS", ())):
+        return {"skipped": f"окружение {env!r} не в EGRUL_ENVS"}
+    task = rm_egrul_task.apply_async(args=[env], kwargs={"limit": int(settings.EGRUL_NIGHTLY_LIMIT)},
+                                     queue="risk_monitoring")
+    return {"queued": task.id, "env": env, "limit": int(settings.EGRUL_NIGHTLY_LIMIT)}

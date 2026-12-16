@@ -160,6 +160,10 @@ INN_RE = re.compile(r"\b(\d{10}|\d{12})\b")
 FIO_LABELS = {"фамилия", "имя", "отчество"}
 # публичный учредитель: государство, субъект, муниципалитет и органы власти от их имени — общий у многих
 # госучреждений, поэтому связью не считается
+# версия разбора выписки: выше сохранённой — выписка разбирается заново из готового PDF, без запроса в ФНС
+# (2 — пометка person у учредителей, 16.12.2026)
+PARSER_VERSION = 2
+
 PUBLIC_RE = re.compile(r"российская федерация|субъект российской|муниципальн|область|край|республика|"
                        r"автономн|город федерального|^федеральн\w* (служба|агентство)|^министерство|^департамент|"
                        r"^комитет|^администрация|^управление|^правительство", re.I)
@@ -321,10 +325,16 @@ def parse_extract(text: str, source_data: Optional[Dict[str, Any]] = None) -> Di
         inn = INN_RE.search(p.get("инн", ""))
         share = re.search(r"[\d]+(?:[.,]\d+)?", p.get("размер доли (в процентах)", "") or "")
         if name or inn:
-            founders.append({"name": name, "inn": inn.group(1) if inn else None,
+            is_public = bool(PUBLIC_RE.search(public or "") or PUBLIC_RE.search(name or ""))
+            inn_v = inn.group(1) if inn else None
+            founders.append({"name": name, "inn": inn_v,
                              "share_pct": float(share.group(0).replace(",", ".")) if share else None,
-                             "public": bool(PUBLIC_RE.search(public or "") or PUBLIC_RE.search(name or ""))})
+                             "public": is_public,
+                             # физлицо (16.12.2026): в выписке ФИО (фамилия / имя / отчество) или ИНН из 12 цифр;
+                             # дашборд скрывает имя только у таких учредителей (ответ 4б по ТЗ)
+                             "person": not is_public and bool(_person(p) or (inn_v and len(inn_v) == 12))})
     prof["founders"] = founders
+    prof["parser"] = PARSER_VERSION
 
     okved = next((v for k, v in by.get("okved_main", []) if "код" in k.lower()), None)
     prof["okved_main"] = okved
@@ -401,8 +411,33 @@ def _keys(prof: Dict[str, Any]) -> Dict[str, set]:
                 if (f.get("inn") or f.get("name")) and not f.get("public")}
     d = prof.get("director") or {}
     people = {x for x in (d.get("inn"), d.get("fio")) if x}
+    # физлица (персональные данные): руководитель всегда; учредитель — ИНН из 12 цифр или без ИНН (консервативно)
+    persons = set(people) | {f["inn"] or f["name"] for f in prof.get("founders") or []
+                             if (f.get("inn") or f.get("name")) and not f.get("public")
+                             and (f["person"] if "person" in f
+                                  else not (f.get("inn") and len(str(f["inn"])) == 10))}
     return {"founder": founders, "director": people, "address": {prof["address_key"]} if prof.get("address_key")
-            else set(), "people": founders | people}
+            else set(), "people": founders | people, "persons": persons}
+
+
+PERSON_LABEL = "физическое лицо"
+
+
+def _mask(out: List[Dict[str, str]], persons: set) -> List[Dict[str, str]]:
+    """ФИО и ИНН физлиц в связях → «физическое лицо» (16.12.2026).
+
+    Связи попадают в профиль организации (видят все роли карточки), в описание риска и в факты резюме модели, а ФИО
+    и доли видят только роли с полной выпиской ЕГРЮЛ (ответ 4б по ТЗ дашбордов). Учредитель-организация (ИНН из 10
+    цифр) и адрес юрлица остаются как есть. Повторы после замены (два разных общих физлица) схлопываются.
+    """
+    seen, res = set(), []
+    for x in out:
+        y = {**x, "value": PERSON_LABEL, "person": True} if x["value"] in persons else x
+        key = (y["kind"], y["value"])
+        if key not in seen:
+            seen.add(key)
+            res.append(y)
+    return res
 
 
 def link(a: Dict[str, Any], b: Dict[str, Any]) -> List[Dict[str, str]]:
@@ -410,7 +445,8 @@ def link(a: Dict[str, Any], b: Dict[str, Any]) -> List[Dict[str, str]]:
     другой; одна — учредитель другой.
 
     Returns:
-        List[Dict[str, str]]: ``{"kind", "value"}``; пусто — связи нет.
+        List[Dict[str, str]]: ``{"kind", "value"}``; у физлица ``value`` = «физическое лицо» и ``person = true``
+        (ФИО и ИНН физлиц сюда не пишутся); пусто — связи нет.
     """
     ka, kb = _keys(a), _keys(b)
     out = []
@@ -426,7 +462,7 @@ def link(a: Dict[str, Any], b: Dict[str, Any]) -> List[Dict[str, str]]:
     for x, y in ((a, b), (b, a)):
         if x.get("inn") and x["inn"] in {f.get("inn") for f in y.get("founders") or []}:
             out.append({"kind": "is_founder", "value": x["inn"]})
-    return out
+    return _mask(out, ka["persons"] | kb["persons"])
 
 
 LINK_TITLES = {"common_founder": "общий учредитель", "common_director": "общий руководитель",
@@ -466,30 +502,40 @@ def summary(prof: Dict[str, Any], name: Optional[str] = None) -> str:
     return ". ".join(p for p in parts if p) + "."
 
 
-def is_due(stored: Optional[Dict[str, Any]], refresh_days: int, now: Optional[datetime] = None) -> bool:
-    """Нужно ли запрашивать выписку: нет сохранённой или она старше ``refresh_days`` дней."""
+def is_due(stored: Optional[Dict[str, Any]], refresh_days: int, now: Optional[datetime] = None,
+           retry_days: int = 1) -> bool:
+    """Нужно ли запрашивать выписку: нет сохранённой, она старше ``refresh_days`` дней или прошлый запрос не дал
+    выписки (``extract_id`` пуст: 401, 503, сеть) и с него прошло ``retry_days`` дней.
+
+    16.12.2026: на stage неудачные запросы 10–14.12 (до настройки токена) иначе ждали бы повтора 90 дней.
+    """
     if not stored or not stored.get("requested_at"):
         return True
     at = stored["requested_at"]
     if isinstance(at, str):
         at = datetime.fromisoformat(at.replace("Z", "+00:00"))
     now = now or datetime.now(at.tzinfo)
-    return (now - at).days >= refresh_days
+    days = (now - at).days
+    if stored.get("extract_id") is None:
+        return days >= retry_days
+    return days >= refresh_days
 
 
 def newer_available(stored: Optional[Dict[str, Any]], existing: Optional[Dict[str, Any]]) -> bool:
     """Есть ли во внешней системе выписка новее сохранённой у нас, которую стоит разобрать без запроса в ФНС
     (15.12.2026: у 7727083115 сохранена выписка без PDF, а через сайт запросили новую — она лежала без разбора).
 
-    Берётся, если у нас нет выписки, сохранённая не разобрана (``parsed = false``) или у внешней id больше.
+    Берётся, если у нас нет выписки, сохранённая не разобрана (``parsed = false``), у внешней id больше или та же
+    выписка разобрана старой версией разбора (``profile.parser`` < ``PARSER_VERSION``).
     """
     if not existing or existing.get("id") is None:
         return False
     if not stored or stored.get("extract_id") is None:
         return True
-    if int(existing["id"]) == int(stored["extract_id"]):
-        return False
     prof = stored.get("profile") or {}
+    if int(existing["id"]) == int(stored["extract_id"]):
+        # та же выписка, но разобрана старой версией разбора — разобрать заново (PDF уже у внешней системы)
+        return prof.get("parsed") is not False and int(prof.get("parser") or 1) < PARSER_VERSION
     return prof.get("parsed") is False or int(existing["id"]) > int(stored["extract_id"])
 
 
@@ -528,3 +574,36 @@ def candidates(org_results: Iterable[Dict[str, Any]]) -> List[Tuple[str, str]]:
             if UL_INN_RE.match(inn) and inn not in out:
                 out[inn] = why
     return list(out.items())
+
+
+def dependents(orgs: Iterable[Tuple[int, Dict[str, Any]]], inns: Iterable[str]) -> List[int]:
+    """Организации, чей профиль зависит от выписок ``inns`` — их пересчитывают после ``egrul/check`` (16.12.2026).
+
+    * сама организация с этим ИНН (блок «ЕГРЮЛ», отметки поставщика);
+    * заказчик, у которого ИНН — победитель группы ротации (связи победителей) или крупнейший поставщик (связь
+      заказчика с поставщиком);
+    * поставщик, у которого ИНН — сторона пары «уклонился — заключил».
+
+    Args:
+        orgs: ``(id организации, ai_analysis)`` из внутренней БД.
+        inns: ИНН с новыми или переразобранными выписками.
+
+    Returns:
+        List[int]: id организаций по возрастанию, без повторов.
+    """
+    want = {str(i).strip() for i in inns if i}
+    out = set()
+    for oid, ai in orgs:
+        ai = ai or {}
+        org = ai.get("organisation") or {}
+        cust = ai.get("customer") or {}
+        sup = ai.get("supplier") or {}
+        related = {str(org.get("inn") or "")}
+        for g in (cust.get("collusion") or {}).get("rotation") or []:
+            related |= {str(w.get("inn") or "") for w in g.get("winners") or []}
+        related.add(str(((cust.get("top_suppliers") or [{}])[0] or {}).get("inn") or ""))
+        for pr in (sup.get("collusion") or {}).get("evasion_pairs") or []:
+            related.add(str(pr.get("evaded_inn") or ""))
+        if related & want:
+            out.add(int(oid))
+    return sorted(out)
