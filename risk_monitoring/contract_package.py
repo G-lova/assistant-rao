@@ -643,16 +643,48 @@ def event_risks(xmls: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
-def events_feed(xmls: Sequence[Dict[str, Any]], limit: int = 50) -> List[Dict[str, Any]]:
-    """Лента событий закупки по всем версиям XML (новые — первыми)."""
+def print_forms_by_xml(files: Sequence[Dict[str, Any]]) -> Dict[int, int]:
+    """Файл печатной формы ЕИС для каждого XML закупки: ``{xml_id: file_id}`` (16.12.2026).
+
+    Печатная форма — файл «Печатная форма …» / ``print_form*`` с ``xml_source_id`` этого XML
+    (:func:`doc_kind.is_print_form`). Из нескольких — не заменённый новой редакцией, затем с большим id.
+
+    Args:
+        files: Файлы закупки (``contract_files.sql``).
+
+    Returns:
+        Dict[int, int]: id XML → id файла печатной формы.
+    """
+    from risk_monitoring.doc_kind import is_print_form
+
+    best: Dict[int, Tuple[bool, int]] = {}
+    for f in files:
+        xid, fid = f.get("xml_source_id"), f.get("id")
+        if not xid or not fid or not is_print_form(f):
+            continue
+        key = (not f.get("superseded_by"), int(fid))
+        if int(xid) not in best or key > best[int(xid)]:
+            best[int(xid)] = key
+    return {xid: key[1] for xid, key in best.items()}
+
+
+def events_feed(xmls: Sequence[Dict[str, Any]], limit: int = 50,
+                print_forms: Optional[Dict[int, int]] = None) -> List[Dict[str, Any]]:
+    """Лента событий закупки по всем версиям XML (новые — первыми).
+
+    ``print_form_file_id`` — файл печатной формы XML события (:func:`print_forms_by_xml`): по нему дашборд открывает
+    паспорт документа (16.12.2026; раньше у события был только ``xml_id``, и документ из «Истории» не открывался).
+    """
     items = []
+    forms = print_forms or {}
     for x in xmls:
         ev = as_json(x.get("event")) or {}
         if not ev:
             continue
         items.append({"xml_id": x.get("id"), "code": ev.get("code"), "title": ev.get("title"),
                       "importance": ev.get("importance"), "event_at": ev.get("event_at") or str(x.get("exact_date") or ""),
-                      "eis_version": x.get("eis_version"), "summary": x.get("resume")})
+                      "eis_version": x.get("eis_version"), "summary": x.get("resume"),
+                      "print_form_file_id": forms.get(int(x["id"])) if x.get("id") else None})
     items.sort(key=lambda e: (str(e.get("event_at") or ""), int(e.get("xml_id") or 0)), reverse=True)
     return items[:limit]
 
@@ -1275,7 +1307,11 @@ def build_contract_analysis(*, card: Dict[str, Any], files: Sequence[Dict[str, A
     risks = drop_same_quote(risks, confirmed, dropped)
     prof = profile(risks, previous_score, confirmed, settings.CONFIRMED_WEIGHT, tuple(settings.SCORE_ZONES),
                    settings.SCORE_DECAY, settings.AI_UNCONFIRMED_WEIGHT)
-    events = events_feed(xmls)
+    forms = print_forms_by_xml(files)
+    events = events_feed(xmls, print_forms=forms)
+    if coll and isinstance(coll.get("bids"), dict) and coll["bids"].get("xml_id"):
+        # печатная форма протокола заявок — ссылка из блока «Заявки» на паспорт документа (16.12.2026)
+        coll["bids"]["print_form_file_id"] = forms.get(int(coll["bids"]["xml_id"]))
     files_brief = [{"file_id": f.get("id"), "file_name": f.get("file_name"), "detected_type": f.get("detected_type"),
                     "total_doc_risk": num(f.get("total_doc_risk")), "analyzed": f.get("rm_status") == "completed",
                     "superseded": bool(f.get("superseded_by")), "source": f.get("source")} for f in files]

@@ -115,12 +115,15 @@ def _participants(body: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     return out
 
 
-def extract_bids(tag: str, body: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def extract_bids(tag: str, body: Dict[str, Any], final_only: bool = True) -> Optional[Dict[str, Any]]:
     """Заявки итогового протокола: номер, цена, последнее предложение, допуск, место, причина отказа.
 
     Args:
         tag: Тег документа.
         body: Нормализованное тело XML (:func:`xml_events.parse_xml`).
+        final_only: Только итоговый протокол (признаки сговора, ``rm_bids``). ``False`` — любой протокол с
+            заявками, например протокол подачи ценовых предложений (``priceOffer``): для паспорта печатной формы
+            протокола (:mod:`protocol_printform`, 16.12.2026).
 
     Returns:
         Optional[Dict[str, Any]]: ``{"auction": bool, "bids": [...]}`` или ``None`` — не итоговый протокол или
@@ -129,7 +132,7 @@ def extract_bids(tag: str, body: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         ``False`` / ``None`` — не указано), ``rating``, ``reject`` (причины отказа, до 300 знаков), ``inn``
         (только в протоколе с участниками).
     """
-    if not FINAL_PROTOCOL_RE.match(tag or ""):
+    if final_only and not FINAL_PROTOCOL_RE.match(tag or ""):
         return None
     apps = _find_applications(body)
     if not apps:
@@ -142,7 +145,8 @@ def extract_bids(tag: str, body: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         admitted_info = a.get("admittedInfo") or {}
         adm = admitted_info.get("appAdmittedInfo") or admitted_info.get("singleAppAdmittedInfo")
         not_adm = admitted_info.get("appNotAdmittedInfo")
-        offer = a.get("lastPriceOffer") or {}
+        # итоговый протокол — lastPriceOffer; протокол подачи ценовых предложений — priceOffer (в итоговом его нет)
+        offer = a.get("lastPriceOffer") or a.get("priceOffer") or {}
         price = _num(a.get("finalPrice"))
         if price is None and isinstance(adm, dict):
             price = _num(adm.get("finalPrice"))
@@ -165,7 +169,8 @@ def extract_bids(tag: str, body: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             "last_offer": last,
             "last_offer_at": offer.get("date") if isinstance(offer, dict) else None,
             "admitted": admitted,
-            "rating": _int(adm.get("appRating")) if isinstance(adm, dict) else None,
+            # место: у допущенной заявки итогового протокола; в протоколе подачи предложений — в commonInfo
+            "rating": (_int(adm.get("appRating")) if isinstance(adm, dict) else None) or _int(common.get("appRating")),
             "reject": "; ".join(reasons)[:300] or None,
             "inn": (parties.get(str(number)) or {}).get("inn"),
         })
