@@ -1888,7 +1888,8 @@ async def egrul_check(environment: str, inns: Optional[List[str]] = None, force:
                 break
             # свежая у нас — пропуск, если только во внешней системе не появилась новая (запрошенная через сайт):
             # её разбираем без запроса в ФНС
-            if not force and not egrul.is_due(stored.get(inn), int(settings.EGRUL_REFRESH_DAYS)) \
+            if not force and not egrul.is_due(stored.get(inn), int(settings.EGRUL_REFRESH_DAYS),
+                                                retry_days=int(getattr(settings, "EGRUL_RETRY_DAYS", 1))) \
                     and not egrul.newer_available(stored.get(inn), existing.get(inn)):
                 out["fresh"] += 1
                 continue

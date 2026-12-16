@@ -159,8 +159,8 @@ class LinksTest(unittest.TestCase):
     def test_is_due(self):
         now = datetime(2026, 12, 10, tzinfo=timezone.utc)
         self.assertTrue(egrul.is_due(None, 90, now))
-        self.assertFalse(egrul.is_due({"requested_at": now - timedelta(days=10)}, 90, now))
-        self.assertTrue(egrul.is_due({"requested_at": now - timedelta(days=91)}, 90, now))
+        self.assertFalse(egrul.is_due({"extract_id": 1, "requested_at": now - timedelta(days=10)}, 90, now))
+        self.assertTrue(egrul.is_due({"extract_id": 1, "requested_at": now - timedelta(days=91)}, 90, now))
 
 
 class CandidatesTest(unittest.TestCase):
@@ -303,6 +303,21 @@ class PersonMaskTest(unittest.TestCase):
         c = {"inn": "7700000003", "founders": [{"inn": None, "name": "FOREIGN LTD", "public": False, "person": False}]}
         d = {"inn": "7700000004", "founders": [{"inn": None, "name": "FOREIGN LTD", "public": False, "person": False}]}
         self.assertEqual(eg.link(c, d), [{"kind": "common_founder", "value": "FOREIGN LTD"}])
+
+
+class RetryDueTest(unittest.TestCase):
+    """Неудачный запрос выписки повторяется через EGRUL_RETRY_DAYS, а не через 90 дней (16.12.2026)."""
+
+    def test_retry(self):
+        from datetime import datetime, timezone
+        from risk_monitoring import egrul as eg
+
+        now = datetime(2026, 12, 16, tzinfo=timezone.utc)
+        failed = {"extract_id": None, "requested_at": datetime(2026, 12, 14, tzinfo=timezone.utc), "error": "401"}
+        ok = {"extract_id": 9, "requested_at": datetime(2026, 12, 14, tzinfo=timezone.utc)}
+        self.assertTrue(eg.is_due(failed, 90, now=now))
+        self.assertFalse(eg.is_due(failed, 90, now=now, retry_days=3))
+        self.assertFalse(eg.is_due(ok, 90, now=now))
 
 
 if __name__ == "__main__":

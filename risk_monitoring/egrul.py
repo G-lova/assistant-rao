@@ -502,15 +502,23 @@ def summary(prof: Dict[str, Any], name: Optional[str] = None) -> str:
     return ". ".join(p for p in parts if p) + "."
 
 
-def is_due(stored: Optional[Dict[str, Any]], refresh_days: int, now: Optional[datetime] = None) -> bool:
-    """Нужно ли запрашивать выписку: нет сохранённой или она старше ``refresh_days`` дней."""
+def is_due(stored: Optional[Dict[str, Any]], refresh_days: int, now: Optional[datetime] = None,
+           retry_days: int = 1) -> bool:
+    """Нужно ли запрашивать выписку: нет сохранённой, она старше ``refresh_days`` дней или прошлый запрос не дал
+    выписки (``extract_id`` пуст: 401, 503, сеть) и с него прошло ``retry_days`` дней.
+
+    16.12.2026: на stage неудачные запросы 10–14.12 (до настройки токена) иначе ждали бы повтора 90 дней.
+    """
     if not stored or not stored.get("requested_at"):
         return True
     at = stored["requested_at"]
     if isinstance(at, str):
         at = datetime.fromisoformat(at.replace("Z", "+00:00"))
     now = now or datetime.now(at.tzinfo)
-    return (now - at).days >= refresh_days
+    days = (now - at).days
+    if stored.get("extract_id") is None:
+        return days >= retry_days
+    return days >= refresh_days
 
 
 def newer_available(stored: Optional[Dict[str, Any]], existing: Optional[Dict[str, Any]]) -> bool:
