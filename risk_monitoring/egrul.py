@@ -401,8 +401,32 @@ def _keys(prof: Dict[str, Any]) -> Dict[str, set]:
                 if (f.get("inn") or f.get("name")) and not f.get("public")}
     d = prof.get("director") or {}
     people = {x for x in (d.get("inn"), d.get("fio")) if x}
+    # физлица (персональные данные): руководитель всегда; учредитель — ИНН из 12 цифр или без ИНН (консервативно)
+    persons = set(people) | {f["inn"] or f["name"] for f in prof.get("founders") or []
+                             if (f.get("inn") or f.get("name")) and not f.get("public")
+                             and not (f.get("inn") and len(str(f["inn"])) == 10)}
     return {"founder": founders, "director": people, "address": {prof["address_key"]} if prof.get("address_key")
-            else set(), "people": founders | people}
+            else set(), "people": founders | people, "persons": persons}
+
+
+PERSON_LABEL = "физическое лицо"
+
+
+def _mask(out: List[Dict[str, str]], persons: set) -> List[Dict[str, str]]:
+    """ФИО и ИНН физлиц в связях → «физическое лицо» (16.12.2026).
+
+    Связи попадают в профиль организации (видят все роли карточки), в описание риска и в факты резюме модели, а ФИО
+    и доли видят только роли с полной выпиской ЕГРЮЛ (ответ 4б по ТЗ дашбордов). Учредитель-организация (ИНН из 10
+    цифр) и адрес юрлица остаются как есть. Повторы после замены (два разных общих физлица) схлопываются.
+    """
+    seen, res = set(), []
+    for x in out:
+        y = {**x, "value": PERSON_LABEL, "person": True} if x["value"] in persons else x
+        key = (y["kind"], y["value"])
+        if key not in seen:
+            seen.add(key)
+            res.append(y)
+    return res
 
 
 def link(a: Dict[str, Any], b: Dict[str, Any]) -> List[Dict[str, str]]:
@@ -410,7 +434,8 @@ def link(a: Dict[str, Any], b: Dict[str, Any]) -> List[Dict[str, str]]:
     другой; одна — учредитель другой.
 
     Returns:
-        List[Dict[str, str]]: ``{"kind", "value"}``; пусто — связи нет.
+        List[Dict[str, str]]: ``{"kind", "value"}``; у физлица ``value`` = «физическое лицо» и ``person = true``
+        (ФИО и ИНН физлиц сюда не пишутся); пусто — связи нет.
     """
     ka, kb = _keys(a), _keys(b)
     out = []
@@ -426,7 +451,7 @@ def link(a: Dict[str, Any], b: Dict[str, Any]) -> List[Dict[str, str]]:
     for x, y in ((a, b), (b, a)):
         if x.get("inn") and x["inn"] in {f.get("inn") for f in y.get("founders") or []}:
             out.append({"kind": "is_founder", "value": x["inn"]})
-    return out
+    return _mask(out, ka["persons"] | kb["persons"])
 
 
 LINK_TITLES = {"common_founder": "общий учредитель", "common_director": "общий руководитель",

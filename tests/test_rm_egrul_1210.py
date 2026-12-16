@@ -263,5 +263,34 @@ class NewerAvailableTest(unittest.TestCase):
         self.assertFalse(eg.newer_available({"extract_id": 5, "profile": {"parsed": True}}, {"id": 4}))
 
 
+class PersonMaskTest(unittest.TestCase):
+    """ФИО и ИНН физлиц не попадают в связи, текст связи и описание риска (16.12.2026, ответ 4б по ТЗ)."""
+
+    def test_mask(self):
+        from risk_monitoring import egrul as eg
+
+        # обезличенные данные: физлицо-учредитель и руководитель, учредитель-организация, общий адрес
+        a = {"inn": "7700000001", "address_key": "г москва ул тестовая д 1",
+             "director": {"fio": "ТЕСТОВ ТЕСТ ТЕСТОВИЧ", "inn": "770000000011"},
+             "founders": [{"inn": "770000000022", "name": "ПРИМЕРОВ П П", "public": False},
+                          {"inn": "7700000099", "name": "ООО ХОЛДИНГ", "public": False}]}
+        b = {"inn": "7700000002", "address_key": "г москва ул тестовая д 1",
+             "director": {"fio": "ТЕСТОВ ТЕСТ ТЕСТОВИЧ", "inn": "770000000011"},
+             "founders": [{"inn": "770000000022", "name": "ПРИМЕРОВ П П", "public": False},
+                          {"inn": "7700000099", "name": "ООО ХОЛДИНГ", "public": False}]}
+        found = eg.link(a, b)
+        text = repr(found) + eg.links(["7700000001", "7700000002"],
+                                      {"7700000001": a, "7700000002": b})[0]["text"]
+        for pd in ("ТЕСТОВ", "ПРИМЕРОВ", "770000000011", "770000000022"):
+            self.assertNotIn(pd, text)
+        kinds = {(x["kind"], x["value"]) for x in found}
+        self.assertIn(("common_founder", "7700000099"), kinds)        # организация остаётся
+        self.assertIn(("common_founder", eg.PERSON_LABEL), kinds)
+        self.assertIn(("common_director", eg.PERSON_LABEL), kinds)
+        self.assertIn(("common_address", "г москва ул тестовая д 1"), kinds)
+        self.assertEqual(len(found), len(kinds))                       # повторы после замены схлопнуты
+        self.assertTrue(eg.strong([{"links": found}]))
+
+
 if __name__ == "__main__":
     unittest.main()
