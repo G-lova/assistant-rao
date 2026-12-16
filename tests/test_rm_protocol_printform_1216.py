@@ -55,10 +55,29 @@ class PassportTest(unittest.TestCase):
         self.assertEqual([(f["context"], f["value"], f["kind"]) for f in raw["finances"]],
                          [("Ценовое предложение, заявка № 222, место 1", 100000.0, "offer_price"),
                           ("Ценовое предложение, заявка № 173, место 2", 120000.5, "offer_price")])
+        # «Где в документе» — раздел печатной формы и ключ XML
+        self.assertEqual(raw["finances"][0]["evidence"]["section"],
+                         "Сведения о поданных ценовых предложениях участника закупки · XML: "
+                         "protocolInfo/applicationsInfo/applicationInfo[appNumber=222]/priceOffer/price")
+        self.assertEqual(raw["dates"][0]["evidence"]["xml_path"], "commonInfo/publishDTInEIS")
         self.assertIn("Окончание подачи ценовых предложений", [d["context"] for d in raw["dates"]])
         self.assertEqual(raw["organizations"][0]["role"], "заказчик")
         self.assertIn("Первое место — заявка № 222, предложение 100 000,00 руб", raw["summary"])
         self.assertEqual(prof["source"], "print_form_xml")
+
+    def test_silent_bidder_and_nmck(self):
+        """Участник без ценового предложения («(нет)» в печатной форме) — с ценой НМЦК; НМЦК и снижение — в паспорте
+        (0372100032726000030: в паспорте было только предложение победителя)."""
+        body = {**SUBMIT, "protocolInfo": {"applicationsInfo": {"applicationInfo": [
+            {"commonInfo": {"appNumber": "1", "appRating": "1"}, "priceOffer": {"price": "99500"}},
+            {"commonInfo": {"appNumber": "2", "appRating": "2"}}]}}}
+        ex, _ = pp.build("epProtocolEF2020SubmitOffers", body, KIND, {"purchase_nmck": "100000"})
+        raw = ex["raw_data"]
+        self.assertEqual([(f["kind"], f["value"]) for f in raw["finances"]],
+                         [("nmck", 100000.0), ("offer_price", 99500.0), ("offer_price", 100000.0)])
+        self.assertIn("не подано, заявка № 2, место 2", raw["finances"][2]["context"])
+        self.assertIn("Снижение лучшего предложения от НМЦК: 0,50 %", [o["value"] for o in raw["other_data"]])
+        self.assertIn("без ценового предложения: 1", raw["summary"])
 
     def test_final_admission(self):
         ex, _ = pp.build("epProtocolEF2020Final", FINAL, KIND, {})
@@ -76,7 +95,9 @@ class PassportTest(unittest.TestCase):
         row = {"xml_source_id": 5, "file_name": "Печатная форма протокола подачи предложений.pdf",
                "source_xml_tag": "epProtocolEF2020SubmitOffers"}
         self.assertTrue(pp.is_stale({"raw_data": {"finances": []}}, row))               # моделью
-        self.assertFalse(pp.is_stale({"raw_data": {"source": "print_form_xml"}}, row))  # уже из XML
+        self.assertTrue(pp.is_stale({"raw_data": {"source": "print_form_xml"}}, row))   # из XML, версия 1
+        self.assertFalse(pp.is_stale({"raw_data": {"source": "print_form_xml",
+                                                   "passport_version": pp.PASSPORT_VERSION}}, row))
         self.assertFalse(pp.is_stale({"raw_data": {"protocol_xml": False}}, row))       # XML без заявок — не повторять
         self.assertFalse(pp.is_stale({"raw_data": {}}, {**row, "xml_source_id": None}))
         self.assertFalse(pp.is_stale({"raw_data": {}}, {**row, "source_xml_tag": "epNotificationEF2020",

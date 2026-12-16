@@ -10,12 +10,15 @@
 * реквизиты протокола — название, номер, номер закупки, даты размещения и процедуры, организация, разместившая
   протокол;
 * предложения участников — в ``finances`` с видом ``offer_price`` («Ценовое предложение, заявка № N, место M»);
+  участник, не подавший ценового предложения («(нет)» в печатной форме), — тоже: его цена равна НМЦК;
+* НМЦК (из карточки закупки) и снижение лучшего предложения от неё;
 * допуск, места и причины отказа — в ``other_data``;
 * полный список заявок — в ``raw_data.bids`` (тот же разбор, что у блока «Заявки» карточки закупки:
   :func:`collusion.extract_bids`).
 
 Формат результата — как у :func:`printform_passport.build` и :func:`contract_printform.build`, поэтому дашборду
-менять ничего не нужно. ФИО членов комиссии из XML в паспорт не попадают.
+менять ничего не нужно. «Где в документе» (``evidence.section``) — раздел печатной формы и ключ XML, откуда взято
+значение (``evidence.xml_path`` — тот же ключ отдельно). ФИО членов комиссии из XML в паспорт не попадают.
 
 Чистые функции — тесты ``tests/test_rm_protocol_printform_1216.py``.
 """
@@ -24,7 +27,22 @@ from typing import Any, Dict, List, Optional, Tuple
 from risk_monitoring import collusion
 
 SECTION = "XML ЕИС"
+# Версия паспорта: выше сохранённой — пересборка без модели (2 — участники без предложения, НМЦК и снижение,
+# раздел печатной формы и ключ XML в «Где в документе», 16.12.2026)
+PASSPORT_VERSION = 2
 SUBJECT_MAX_CHARS = 2000
+# Названия протоколов по тегу XML (как в шапке печатной формы); иначе — из типа печатной формы
+TITLES = (
+    ("SubmitOffers", "Протокол подачи ценовых предложений"),
+    ("FinalPart", "Протокол подведения итогов определения поставщика (части заявок)"),
+    ("Final", "Протокол подведения итогов определения поставщика"),
+)
+# Разделы печатной формы — для «Где в документе»
+SEC_HEAD = "Сведения о протоколе"
+SEC_OFFERS = "Сведения о поданных ценовых предложениях участника закупки"
+SEC_APPS = "Сведения о заявках участников"
+SEC_PUBLISHER = "Организатор"
+SEC_NMCK = "Начальная (максимальная) цена контракта"
 MAX_BIDS = 50          # заявок в паспорте (finances / other_data); весь список — в raw_data.bids и bids_total
 REJECT_MAX_CHARS = 300
 
@@ -49,13 +67,30 @@ def _money_str(value: float) -> str:
     return f"{value:,.2f}".replace(",", " ").replace(".", ",")
 
 
-def _ev(label: str, value: Any) -> Dict[str, Any]:
-    """Доказательство «подпись значение» из XML."""
-    return {"fragment": f"{label} {value}"[:300], "section": SECTION, "page": None, "confidence": 1.0}
+def _ev(label: str, value: Any, section: str = SECTION, path: Optional[str] = None) -> Dict[str, Any]:
+    """Доказательство «подпись значение»: раздел печатной формы и ключ XML, откуда взято значение.
+
+    Args:
+        label: Подпись значения.
+        value: Значение (как в печатной форме).
+        section: Раздел печатной формы.
+        path: Ключ XML (``commonInfo/publishDTInEIS`` …); ``None`` — значение не из XML протокола.
+
+    Returns:
+        Dict[str, Any]: ``fragment``, ``section`` («Раздел · XML: ключ» — колонка «Где в документе»), ``page``,
+        ``confidence``, ``xml_path``.
+    """
+    where = f"{section} · XML: {path}" if path else section
+    return {"fragment": f"{label} {value}"[:300], "section": where, "page": None, "confidence": 1.0,
+            "xml_path": path}
 
 
-def _title(print_kind: Dict[str, Any]) -> str:
-    """Название протокола из типа печатной формы: «Печатная форма ЕИС: протокол подачи …» → «Протокол подачи …»."""
+def _title(print_kind: Dict[str, Any], tag: str = "") -> str:
+    """Название протокола: по тегу XML (как в шапке печатной формы), иначе из типа печатной формы
+    («Печатная форма ЕИС: рассмотрены заявки …» → «Рассмотрены заявки …»)."""
+    for key, title in TITLES:
+        if key in (tag or ""):
+            return title
     text = str(print_kind.get("type_decode") or "протокол").split(":", 1)[-1].strip()
     text = text.replace(" (изменение)", "")
     return (text[:1].upper() + text[1:]) if text else "Протокол"
@@ -98,36 +133,67 @@ def build(tag: str, body: Dict[str, Any], print_kind: Dict[str, Any],
     bids: List[Dict[str, Any]] = parsed["bids"]
     number = common.get("docNumberExternal") or common.get("docNumber")
     purchase_number = common.get("purchaseNumber") or row.get("purchase_number")
-    title = _title(print_kind) + (f" № {number}" if number else "")
+    title = _title(print_kind, tag) + (f" № {number}" if number else "")
+    nmck = None
+    try:
+        nmck = float(str(row.get("purchase_nmck")).replace(" ", "").replace(",", ".")) \
+            if row.get("purchase_nmck") not in (None, "") else None
+    except ValueError:
+        nmck = None
     subject = (row.get("purchase_subject") or "")[:SUBJECT_MAX_CHARS] or None
 
     dates = []
-    for label, kind, value in (
-            ("Дата размещения протокола в ЕИС", "publication", common.get("publishDTInEIS")),
-            ("Дата проведения процедуры", "protocol", common.get("procedureDT")),
-            ("Начало подачи ценовых предложений", "bidding",
-             _get(body, "protocolInfo", "procedureInfo", "startDT")),
-            ("Окончание подачи ценовых предложений", "bidding",
-             _get(body, "protocolInfo", "procedureInfo", "endDT")),
-            ("Дата подписания протокола", "signing", common.get("signDT"))):
+    for label, kind, path in (
+            ("Дата размещения протокола в ЕИС", "publication", "commonInfo/publishDTInEIS"),
+            ("Дата проведения процедуры", "protocol", "commonInfo/procedureDT"),
+            ("Начало подачи ценовых предложений", "bidding", "protocolInfo/procedureInfo/startDT"),
+            ("Окончание подачи ценовых предложений", "bidding", "protocolInfo/procedureInfo/endDT"),
+            ("Дата подписания протокола", "signing", "commonInfo/signDT")):
+        value = _get(body, *path.split("/"))
         if _date(value):
-            dates.append({"value": _date(value), "context": label, "kind": kind, "evidence": _ev(label, _date(value))})
+            dates.append({"value": _date(value), "context": label, "kind": kind,
+                          "evidence": _ev(label, _date(value), SEC_HEAD, path)})
 
     # заявки по месту (без места — в конце, по номеру заявки), как в таблице блока «Заявки»
     ordered = sorted(bids, key=lambda b: (b.get("rating") is None, b.get("rating") or 0, str(b.get("app_number") or "")))
     finances, other = [], []
+    if nmck is not None:
+        finances.append({"value": nmck, "currency": "RUB", "context": "Начальная (максимальная) цена контракта",
+                         "kind": "nmck", "evidence": _ev("НМЦК", _money_str(nmck), SEC_NMCK + " (извещение)")})
+    sec = SEC_OFFERS if "SubmitOffers" in (tag or "") else SEC_APPS
+    apps_path = "protocolInfo/applicationsInfo/applicationInfo"
     for b in ordered[:MAX_BIDS]:
         place = f", место {b['rating']}" if b.get("rating") is not None else ""
         name = f"заявка № {b.get('app_number') or '—'}{place}"
+        num_key = f"[appNumber={b.get('app_number')}]"
         if b.get("price") is not None:
             label = f"Ценовое предложение, {name}"
+            src = str(b.get("price_src") or "applicationInfo/priceOffer/price").replace("applicationInfo",
+                                                                                      "applicationInfo" + num_key, 1)
             finances.append({"value": float(b["price"]), "currency": "RUB", "context": label, "kind": "offer_price",
-                             "evidence": _ev(label + ":", _money_str(float(b["price"])))})
+                             "evidence": _ev(label + ":", _money_str(float(b["price"])), sec,
+                                             "protocolInfo/applicationsInfo/" + src)})
+        elif nmck is not None:
+            # ценового предложения нет («(нет)» в печатной форме): цена заявки — НМЦК (как в блоке «Заявки»)
+            label = f"Ценовое предложение не подано, {name} (цена заявки — НМЦК)"
+            finances.append({"value": nmck, "currency": "RUB", "context": label, "kind": "offer_price",
+                             "evidence": _ev(label + ":", "(нет)", sec, f"{apps_path}{num_key} (нет priceOffer)")})
+        else:
+            text = f"{name[:1].upper() + name[1:]} — ценовое предложение не подано"
+            other.append({"value": text, "evidence": _ev("", text, sec, f"{apps_path}{num_key}")})
         if b.get("admitted") is not None or b.get("reject"):
             status = "допущена" if b.get("admitted") else "отклонена"
             reason = f": {str(b['reject'])[:REJECT_MAX_CHARS]}" if b.get("reject") else ""
             text = f"{name[:1].upper() + name[1:]} — {status}{reason}"
-            other.append({"value": text, "evidence": _ev("", text)})
+            other.append({"value": text, "evidence": _ev("", text, SEC_APPS, f"{apps_path}{num_key}/admittedInfo")})
+    priced = [b for b in bids if b.get("price") is not None]
+    top = min(priced, key=lambda b: float(b["price"])) if priced else None
+    drop = round((1 - float(top["price"]) / nmck) * 100, 2) if top and nmck else None
+    if drop is not None and 0 <= drop <= 100:
+        text = f"Снижение лучшего предложения от НМЦК: {drop:.2f} %".replace(".", ",")
+        src = str(top.get("price_src") or "applicationInfo/priceOffer/price").replace(
+            "applicationInfo", f"applicationInfo[appNumber={top.get('app_number')}]", 1)
+        other.append({"value": text, "evidence": _ev("", text, sec, "protocolInfo/applicationsInfo/" + src)})
 
     organizations = []
     org = _get(body, "protocolPublisherInfo", "publisherOrg") or {}
@@ -135,13 +201,16 @@ def build(tag: str, body: Dict[str, Any], print_kind: Dict[str, Any],
         role = "заказчик" if _get(body, "protocolPublisherInfo", "publisherRole") == "CU" else "организатор"
         organizations.append({"role": role, "name": org.get("fullName"), "inn": org.get("INN"),
                               "kpp": org.get("KPP"), "ogrn": None, "address": org.get("postAddress"),
-                              "evidence": _ev("Протокол разместил", org.get("fullName") or org.get("INN"))})
+                              "evidence": _ev("Протокол разместил", org.get("fullName") or org.get("INN"),
+                                              SEC_PUBLISHER, "protocolPublisherInfo/publisherOrg")})
 
     admitted = sum(1 for b in bids if b.get("admitted"))
+    silent = sum(1 for b in bids if b.get("price") is None)
     winner = next((b for b in ordered if b.get("rating") == 1), None)
     summary = ". ".join(x for x in [
         title + (f" по закупке {purchase_number}" if purchase_number else ""),
-        f"Заявок: {len(bids)}" + (f", допущено: {admitted}" if any(b.get("admitted") is not None for b in bids) else ""),
+        f"Заявок: {len(bids)}" + (f", допущено: {admitted}" if any(b.get("admitted") is not None for b in bids) else "")
+        + (f", без ценового предложения: {silent}" if silent else ""),
         (f"Первое место — заявка № {winner.get('app_number')}, предложение {_money_str(float(winner['price']))} руб"
          if winner and winner.get("price") is not None else None),
     ] if x) + "."
@@ -158,17 +227,20 @@ def build(tag: str, body: Dict[str, Any], print_kind: Dict[str, Any],
         "procurement_subject": {"description": subject or "", "evidence": None, "items": []},
         "other_data": other,
         # полный разбор заявок — тот же, что у блока «Заявки» карточки закупки
-        "bids": [{k: b.get(k) for k in ("app_number", "price", "last_offer_at", "admitted", "rating", "reject")}
+        "bids": [{k: b.get(k) for k in ("app_number", "price", "last_offer_at", "admitted", "rating", "reject",
+                                         "price_src")}
                  for b in ordered],
         "bids_total": len(bids),
         "auction": bool(parsed.get("auction")),
         "xml_tag": tag,
         "source": "print_form_xml",
+        "passport_version": PASSPORT_VERSION,
     }
     extraction = {"readability": {"status": "allow", "readability_score": 1.0, "main_language": "ru", "issues": []},
                   "raw_data": raw_data}
-    key_conditions = [{"name": d["context"], "value": d["value"], "section": SECTION} for d in dates] + \
-                     [{"name": f["context"], "value": f"{_money_str(f['value'])} RUB", "section": SECTION}
+    key_conditions = [{"name": d["context"], "value": d["value"], "section": d["evidence"]["section"]}
+                      for d in dates] + \
+                     [{"name": f["context"], "value": f"{_money_str(f['value'])} RUB", "section": f["evidence"]["section"]}
                       for f in finances]
     profile = {
         "resume": summary,
@@ -186,7 +258,8 @@ def build(tag: str, body: Dict[str, Any], print_kind: Dict[str, Any],
 
 
 def is_stale(ai_analysis: Optional[Dict[str, Any]], row: Dict[str, Any]) -> bool:
-    """Сохранённый паспорт печатной формы протокола, собранный не по XML (моделью или правилами по тексту).
+    """Сохранённый паспорт печатной формы протокола, собранный не по XML (моделью или правилами по тексту) или по XML
+    прошлой версией паспорта.
 
     Такой результат пересобирается без модели (:meth:`AIFileAnalyzer._needs_rebuild`). Если XML протокола
     при пересборке не найдётся или заявок в нём нет, паспорт снова строится по тексту и помечается
@@ -197,14 +270,21 @@ def is_stale(ai_analysis: Optional[Dict[str, Any]], row: Dict[str, Any]) -> bool
         row: Строка ``files_meta.sql``.
 
     Returns:
-        bool: ``True`` — печатная форма протокола, связанная с XML, с паспортом не из XML.
+        bool: ``True`` — печатная форма протокола, связанная с XML, с паспортом не из XML или из XML старой
+        версии (``raw_data.passport_version`` < ``PASSPORT_VERSION``).
     """
     if not isinstance(ai_analysis, dict) or not row.get("xml_source_id"):
         return False
     raw = ai_analysis.get("raw_data")
-    if not isinstance(raw, dict) or raw.get("source") == "print_form_xml" or raw.get("protocol_xml") is False:
+    if not isinstance(raw, dict) or raw.get("protocol_xml") is False:
         return False
     from risk_monitoring import doc_kind
 
+    # сначала — что это печатная форма протокола (паспорт контракта из XML тоже source = print_form_xml)
     kind = doc_kind.print_form_kind(row) if doc_kind.is_print_form(row) else None
-    return bool(kind) and kind.get("group") == "protocol"
+    if not kind or kind.get("group") != "protocol":
+        return False
+    if raw.get("source") == "print_form_xml":
+        # паспорт из XML, но старой версии — пересобрать (новые поля, «Где в документе»)
+        return int(raw.get("passport_version") or 1) < PASSPORT_VERSION
+    return True

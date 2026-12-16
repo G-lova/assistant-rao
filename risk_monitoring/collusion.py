@@ -146,11 +146,17 @@ def extract_bids(tag: str, body: Dict[str, Any], final_only: bool = True) -> Opt
         adm = admitted_info.get("appAdmittedInfo") or admitted_info.get("singleAppAdmittedInfo")
         not_adm = admitted_info.get("appNotAdmittedInfo")
         # итоговый протокол — lastPriceOffer; протокол подачи ценовых предложений — priceOffer (в итоговом его нет)
-        offer = a.get("lastPriceOffer") or a.get("priceOffer") or {}
+        offer_key = "lastPriceOffer" if a.get("lastPriceOffer") else ("priceOffer" if a.get("priceOffer") else None)
+        offer = a.get(offer_key) if offer_key else {}
         price = _num(a.get("finalPrice"))
+        # ключ XML, из которого взята цена, — для «Где в документе» паспорта печатной формы (16.12.2026)
+        price_src = "applicationInfo/finalPrice" if price is not None else None
         if price is None and isinstance(adm, dict):
             price = _num(adm.get("finalPrice"))
+            price_src = "applicationInfo/admittedInfo/appAdmittedInfo/finalPrice" if price is not None else None
         last = _num(offer.get("price")) if isinstance(offer, dict) else None
+        if price is None and last is not None:
+            price_src = f"applicationInfo/{offer_key}/price"
         admitted: Optional[bool] = None
         if isinstance(adm, dict):
             flag = adm.get("admitted")
@@ -173,6 +179,7 @@ def extract_bids(tag: str, body: Dict[str, Any], final_only: bool = True) -> Opt
             "rating": (_int(adm.get("appRating")) if isinstance(adm, dict) else None) or _int(common.get("appRating")),
             "reject": "; ".join(reasons)[:300] or None,
             "inn": (parties.get(str(number)) or {}).get("inn"),
+            "price_src": price_src,
         })
     return {"auction": bool(AUCTION_RE.search(tag)), "bids": bids}
 
