@@ -160,6 +160,10 @@ INN_RE = re.compile(r"\b(\d{10}|\d{12})\b")
 FIO_LABELS = {"фамилия", "имя", "отчество"}
 # публичный учредитель: государство, субъект, муниципалитет и органы власти от их имени — общий у многих
 # госучреждений, поэтому связью не считается
+# версия разбора выписки: выше сохранённой — выписка разбирается заново из готового PDF, без запроса в ФНС
+# (2 — пометка person у учредителей, 16.12.2026)
+PARSER_VERSION = 2
+
 PUBLIC_RE = re.compile(r"российская федерация|субъект российской|муниципальн|область|край|республика|"
                        r"автономн|город федерального|^федеральн\w* (служба|агентство)|^министерство|^департамент|"
                        r"^комитет|^администрация|^управление|^правительство", re.I)
@@ -321,10 +325,16 @@ def parse_extract(text: str, source_data: Optional[Dict[str, Any]] = None) -> Di
         inn = INN_RE.search(p.get("инн", ""))
         share = re.search(r"[\d]+(?:[.,]\d+)?", p.get("размер доли (в процентах)", "") or "")
         if name or inn:
-            founders.append({"name": name, "inn": inn.group(1) if inn else None,
+            is_public = bool(PUBLIC_RE.search(public or "") or PUBLIC_RE.search(name or ""))
+            inn_v = inn.group(1) if inn else None
+            founders.append({"name": name, "inn": inn_v,
                              "share_pct": float(share.group(0).replace(",", ".")) if share else None,
-                             "public": bool(PUBLIC_RE.search(public or "") or PUBLIC_RE.search(name or ""))})
+                             "public": is_public,
+                             # физлицо (16.12.2026): в выписке ФИО (фамилия / имя / отчество) или ИНН из 12 цифр;
+                             # дашборд скрывает имя только у таких учредителей (ответ 4б по ТЗ)
+                             "person": not is_public and bool(_person(p) or (inn_v and len(inn_v) == 12))})
     prof["founders"] = founders
+    prof["parser"] = PARSER_VERSION
 
     okved = next((v for k, v in by.get("okved_main", []) if "код" in k.lower()), None)
     prof["okved_main"] = okved
@@ -404,7 +414,8 @@ def _keys(prof: Dict[str, Any]) -> Dict[str, set]:
     # физлица (персональные данные): руководитель всегда; учредитель — ИНН из 12 цифр или без ИНН (консервативно)
     persons = set(people) | {f["inn"] or f["name"] for f in prof.get("founders") or []
                              if (f.get("inn") or f.get("name")) and not f.get("public")
-                             and not (f.get("inn") and len(str(f["inn"])) == 10)}
+                             and (f["person"] if "person" in f
+                                  else not (f.get("inn") and len(str(f["inn"])) == 10))}
     return {"founder": founders, "director": people, "address": {prof["address_key"]} if prof.get("address_key")
             else set(), "people": founders | people, "persons": persons}
 
@@ -506,15 +517,17 @@ def newer_available(stored: Optional[Dict[str, Any]], existing: Optional[Dict[st
     """Есть ли во внешней системе выписка новее сохранённой у нас, которую стоит разобрать без запроса в ФНС
     (15.12.2026: у 7727083115 сохранена выписка без PDF, а через сайт запросили новую — она лежала без разбора).
 
-    Берётся, если у нас нет выписки, сохранённая не разобрана (``parsed = false``) или у внешней id больше.
+    Берётся, если у нас нет выписки, сохранённая не разобрана (``parsed = false``), у внешней id больше или та же
+    выписка разобрана старой версией разбора (``profile.parser`` < ``PARSER_VERSION``).
     """
     if not existing or existing.get("id") is None:
         return False
     if not stored or stored.get("extract_id") is None:
         return True
-    if int(existing["id"]) == int(stored["extract_id"]):
-        return False
     prof = stored.get("profile") or {}
+    if int(existing["id"]) == int(stored["extract_id"]):
+        # та же выписка, но разобрана старой версией разбора — разобрать заново (PDF уже у внешней системы)
+        return prof.get("parsed") is not False and int(prof.get("parser") or 1) < PARSER_VERSION
     return prof.get("parsed") is False or int(existing["id"]) > int(stored["extract_id"])
 
 

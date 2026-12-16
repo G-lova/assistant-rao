@@ -87,6 +87,9 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(p["founders"][0]["share_pct"], 50.0)
         self.assertEqual(p["founders"][1]["name"], 'ОБЩЕСТВО С ОГРАНИЧЕННОЙ ОТВЕТСТВЕННОСТЬЮ "БЕТА"')
         self.assertFalse(p["founders"][1]["public"])
+        # пометка физлица (16.12.2026): ФИО → person, организация → нет
+        self.assertEqual([f["person"] for f in p["founders"]], [True, False])
+        self.assertEqual(p["parser"], egrul.PARSER_VERSION)
         self.assertEqual(p["address"], "123456, Г.МОСКВА, УЛ. ЛЕСНАЯ, Д. 1, ПОМЕЩ. 5")   # без e-mail
         self.assertEqual(p["address_key"], "г москва ул лесная д 1")                       # без индекса и помещения
         self.assertEqual(p["okved_main"], "46.69 Торговля оптовая прочими машинами и оборудованием")
@@ -261,6 +264,11 @@ class NewerAvailableTest(unittest.TestCase):
         self.assertTrue(eg.newer_available({"extract_id": 1, "profile": {"parsed": False}}, {"id": 4}))
         self.assertTrue(eg.newer_available({"extract_id": 1, "profile": {"parsed": True}}, {"id": 4}))
         self.assertFalse(eg.newer_available({"extract_id": 5, "profile": {"parsed": True}}, {"id": 4}))
+        # та же выписка, разобранная старой версией, — разобрать заново; текущей версией — нет
+        self.assertTrue(eg.newer_available({"extract_id": 4, "profile": {"parsed": True}}, {"id": 4}))
+        self.assertFalse(eg.newer_available({"extract_id": 4, "profile": {"parsed": True,
+                                                                          "parser": eg.PARSER_VERSION}}, {"id": 4}))
+        self.assertFalse(eg.newer_available({"extract_id": 4, "profile": {"parsed": False}}, {"id": 4}))
 
 
 class PersonMaskTest(unittest.TestCase):
@@ -290,6 +298,10 @@ class PersonMaskTest(unittest.TestCase):
         self.assertIn(("common_address", "г москва ул тестовая д 1"), kinds)
         self.assertEqual(len(found), len(kinds))                       # повторы после замены схлопнуты
         self.assertTrue(eg.strong([{"links": found}]))
+        # пометка person из разбора важнее догадки по ИНН: иностранная организация без ИНН — не физлицо
+        c = {"inn": "7700000003", "founders": [{"inn": None, "name": "FOREIGN LTD", "public": False, "person": False}]}
+        d = {"inn": "7700000004", "founders": [{"inn": None, "name": "FOREIGN LTD", "public": False, "person": False}]}
+        self.assertEqual(eg.link(c, d), [{"kind": "common_founder", "value": "FOREIGN LTD"}])
 
 
 if __name__ == "__main__":
