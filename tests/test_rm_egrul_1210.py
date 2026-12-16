@@ -109,7 +109,7 @@ class ParseTest(unittest.TestCase):
 """
         p = egrul.parse_extract(text)
         self.assertEqual(p["founders"], [{"name": "Российская Федерация", "inn": None, "share_pct": None,
-                                          "public": True}])
+                                          "public": True, "person": False}])
         other = {**_prof([("Российская Федерация", None)]), "founders": p["founders"]}
         self.assertEqual(egrul.link({**p, "inn": "1"}, {**other, "inn": "2"}), [])
 
@@ -260,7 +260,8 @@ class NewerAvailableTest(unittest.TestCase):
 
         self.assertFalse(eg.newer_available({"extract_id": 4}, None))
         self.assertTrue(eg.newer_available(None, {"id": 4}))
-        self.assertFalse(eg.newer_available({"extract_id": 4, "profile": {"parsed": True}}, {"id": 4}))
+        self.assertFalse(eg.newer_available({"extract_id": 4, "profile": {"parsed": True,
+                                                                          "parser": eg.PARSER_VERSION}}, {"id": 4}))
         self.assertTrue(eg.newer_available({"extract_id": 1, "profile": {"parsed": False}}, {"id": 4}))
         self.assertTrue(eg.newer_available({"extract_id": 1, "profile": {"parsed": True}}, {"id": 4}))
         self.assertFalse(eg.newer_available({"extract_id": 5, "profile": {"parsed": True}}, {"id": 4}))
