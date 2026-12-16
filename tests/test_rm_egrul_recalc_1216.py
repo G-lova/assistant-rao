@@ -97,5 +97,28 @@ class EgrulCheckTest(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
+
+class DailyRefreshTest(unittest.TestCase):
+    """Ночная дозагрузка за вчера (16.12.2026)."""
+
+    def test_date_moscow(self):
+        from datetime import datetime, timezone
+
+        with stubbed_import("risk_monitoring.tasks") as t:
+            # 23:47 UTC 16.12 = 02:47 МСК 17.12 → вчера по Москве — 16.12 (по UTC было бы 15.12)
+            self.assertEqual(t.refresh_date(datetime(2026, 12, 16, 23, 47, tzinfo=timezone.utc)), "2026-12-16")
+            self.assertEqual(t.refresh_date(datetime(2026, 12, 16, 23, 47, tzinfo=timezone.utc), 2), "2026-12-15")
+
+    def test_settings_and_beat(self):
+        from pathlib import Path
+        from configs import settings
+
+        self.assertTrue(settings.DAILY_REFRESH_ENABLED)
+        self.assertTrue(2 <= settings.DAILY_REFRESH_HOUR < 5)   # после пересчёта правил порталом, до 05:40
+        src = (Path(__file__).resolve().parents[1] / "celery_app.py").read_text(encoding="utf-8")
+        self.assertIn("'rm-daily-refresh'", src)
+        self.assertIn("'rm-egrul-nightly'", src)
+
+
 if __name__ == "__main__":
     unittest.main()

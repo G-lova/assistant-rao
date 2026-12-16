@@ -459,6 +459,16 @@ CUSTOMER_BEHAVIOUR_WEIGHT = 0.0
 # Celery beat запускает его сам для последней даты выгрузки окружения DAILY_ENVIRONMENT
 DAILY_WATCHDOG_ENABLED = True
 DAILY_WATCHDOG_HOUR = 6
+# Ночная дозагрузка за предыдущий день (16.12.2026): POST /daily с refresh = true за вчерашнюю дату (по Москве).
+# Документы, догруженные за дату после утреннего прогона, анализируются, затронутые закупки и сводка за дату
+# пересобираются; уже проанализированное повторно не анализируется. 02:47 — после ночного пересчёта правил порталом
+# (на проде ≈ 01:42–02:04; анализ — после него, as_of_analysis_2026-11-30) и до утреннего прогона 05:40. С ночной
+# задачей ЕГРЮЛ (02:17, до ≈ 26 мин) не мешают друг другу: очередь risk_monitoring, два процесса. Если прогон за
+# другую дату ещё идёт, дозагрузка ждёт его (DAILY_ONE_DATE_AT_A_TIME); идущий прогон за вчера не дублируется.
+DAILY_REFRESH_ENABLED = True
+DAILY_REFRESH_HOUR = 2
+DAILY_REFRESH_MINUTE = 47
+DAILY_REFRESH_DAYS_BACK = 1            # за какой день: 1 — вчера
 DAILY_ENVIRONMENT = ENVIRONMENT         # окружение текущей установки (APP_ENV)
 DAILY_PUSH = True                      # записывать результаты этапов во внешнюю БД
 # Сводка — и в risk_monitoring_daily_runs (POST /api/risk-monitoring/daily-runs, ТЗ 09.10.2026); у нас — всегда

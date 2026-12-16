@@ -174,6 +174,12 @@ celery_app.conf.update(
             'options': {'queue': 'risk_monitoring'},
         },
         # Незавершённые ежедневные прогоны (partial / failed / оборванные) доделываются в тот же день
+        # ночная дозагрузка за вчерашнюю дату: POST /daily с refresh = true (16.12.2026)
+        'rm-daily-refresh': {
+            'task': 'rm_daily_refresh_task',
+            'schedule': crontab(hour=settings.DAILY_REFRESH_HOUR, minute=settings.DAILY_REFRESH_MINUTE),
+            'options': {'queue': 'risk_monitoring'},
+        },
         'rm-daily-resume': {
             'task': 'rm_daily_resume_task',
             'schedule': crontab(minute=f"*/{settings.DAILY_RESUME_EVERY_MIN}"),

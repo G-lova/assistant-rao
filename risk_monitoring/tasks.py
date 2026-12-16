@@ -1614,6 +1614,46 @@ def rm_daily_watchdog_task(self) -> Dict[str, Any]:
     return {k: v for k, v in out.items() if k != "summary"} if isinstance(out, dict) else out
 
 
+def refresh_date(now: Optional[Any] = None, days_back: int = 1) -> str:
+    """Дата ночной дозагрузки: ``days_back`` дней назад по московскому времени (расписание — по Москве).
+
+    Args:
+        now: Текущее время (для тестов); ``None`` — сейчас.
+        days_back: Сколько дней назад.
+
+    Returns:
+        str: ``ГГГГ-ММ-ДД``.
+    """
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    msk = ZoneInfo("Europe/Moscow")
+    now = now.astimezone(msk) if now is not None else datetime.now(msk)
+    return (now.date() - timedelta(days=int(days_back))).isoformat()
+
+
+@celery_app.task(bind=True, name="rm_daily_refresh_task", soft_time_limit=120, time_limit=180)
+def rm_daily_refresh_task(self) -> Dict[str, Any]:
+    """Ночная дозагрузка (16.12.2026): ставит ``rm_daily_task`` за вчерашнюю дату с ``refresh = True`` — то же, что
+    ``POST /risk-monitoring/daily {"date": <вчера>, "refresh": true}`` для окружения установки (``DAILY_ENVIRONMENT``).
+
+    Идущий прогон за эту дату второй раз не запустится (защита ``_daily_run``); продолжения при сбое — обычные.
+
+    Returns:
+        Dict[str, Any]: ``queued`` (id задачи) и ``date`` или ``skipped`` (причина).
+    """
+    from configs import settings
+
+    if not getattr(settings, "DAILY_REFRESH_ENABLED", False):
+        return {"skipped": "DAILY_REFRESH_ENABLED = False"}
+    day = refresh_date(days_back=int(getattr(settings, "DAILY_REFRESH_DAYS_BACK", 1)))
+    env = settings.DAILY_ENVIRONMENT
+    task = rm_daily_task.apply_async(args=[env, day], kwargs={"refresh": True, "push": settings.DAILY_PUSH},
+                                     queue="risk_monitoring")
+    logger.info(f"Ночная дозагрузка за {day} ({env}): rm_daily_task[{task.id}]")
+    return {"queued": task.id, "date": day, "env": env}
+
+
 async def _run_alive(env: str, export_date: str) -> bool:
     """Идёт ли прогон за дату: блокировку ``rm_daily:<env>:<дата>`` держит живой процесс.
 
