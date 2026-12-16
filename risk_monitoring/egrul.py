@@ -574,3 +574,36 @@ def candidates(org_results: Iterable[Dict[str, Any]]) -> List[Tuple[str, str]]:
             if UL_INN_RE.match(inn) and inn not in out:
                 out[inn] = why
     return list(out.items())
+
+
+def dependents(orgs: Iterable[Tuple[int, Dict[str, Any]]], inns: Iterable[str]) -> List[int]:
+    """Организации, чей профиль зависит от выписок ``inns`` — их пересчитывают после ``egrul/check`` (16.12.2026).
+
+    * сама организация с этим ИНН (блок «ЕГРЮЛ», отметки поставщика);
+    * заказчик, у которого ИНН — победитель группы ротации (связи победителей) или крупнейший поставщик (связь
+      заказчика с поставщиком);
+    * поставщик, у которого ИНН — сторона пары «уклонился — заключил».
+
+    Args:
+        orgs: ``(id организации, ai_analysis)`` из внутренней БД.
+        inns: ИНН с новыми или переразобранными выписками.
+
+    Returns:
+        List[int]: id организаций по возрастанию, без повторов.
+    """
+    want = {str(i).strip() for i in inns if i}
+    out = set()
+    for oid, ai in orgs:
+        ai = ai or {}
+        org = ai.get("organisation") or {}
+        cust = ai.get("customer") or {}
+        sup = ai.get("supplier") or {}
+        related = {str(org.get("inn") or "")}
+        for g in (cust.get("collusion") or {}).get("rotation") or []:
+            related |= {str(w.get("inn") or "") for w in g.get("winners") or []}
+        related.add(str(((cust.get("top_suppliers") or [{}])[0] or {}).get("inn") or ""))
+        for pr in (sup.get("collusion") or {}).get("evasion_pairs") or []:
+            related.add(str(pr.get("evaded_inn") or ""))
+        if related & want:
+            out.add(int(oid))
+    return sorted(out)

@@ -968,6 +968,8 @@ class EgrulCheckRequest(BaseModel):
     inns: Optional[List[str]] = None
     force: bool = False
     limit: Optional[int] = None
+    # после прогона — пересчёт организаций, зависящих от новых выписок; None — по EGRUL_RECALC_ORGS (16.12.2026)
+    recalc_orgs: Optional[bool] = None
 
 
 @router.post("/egrul/check", status_code=status.HTTP_202_ACCEPTED)
@@ -990,7 +992,8 @@ async def egrul_check(req: EgrulCheckRequest = None,
     if env not in tuple(getattr(settings, "EGRUL_ENVS", ())):
         return {"status": "disabled", "env": env, "detail": "ЕГРЮЛ не включён для окружения (EGRUL_ENVS)"}
     req = req or EgrulCheckRequest()
-    task = rm_egrul_task.apply_async(args=[x_api_database, req.inns, req.force, req.limit], queue="risk_monitoring")
+    task = rm_egrul_task.apply_async(args=[x_api_database, req.inns, req.force, req.limit],
+                                     kwargs={"recalc_orgs": req.recalc_orgs}, queue="risk_monitoring")
     return {"status": "accepted", "task_id": task.id}
 
 

@@ -320,5 +320,37 @@ class RetryDueTest(unittest.TestCase):
         self.assertFalse(eg.is_due(ok, 90, now=now))
 
 
+class DependentsTest(unittest.TestCase):
+    """Какие организации пересчитать после новых выписок (16.12.2026)."""
+
+    def test_dependents(self):
+        from risk_monitoring import egrul as eg
+
+        orgs = [
+            (1, {"organisation": {"inn": "7700000001"}}),                                   # сама организация
+            (2, {"organisation": {"inn": "7700000002"},                                      # заказчик ротации
+                 "customer": {"collusion": {"rotation": [{"winners": [{"inn": "7700000001"}]}]}}}),
+            (3, {"organisation": {"inn": "7700000003"},                                      # крупнейший поставщик
+                 "customer": {"top_suppliers": [{"inn": "7700000001"}]}}),
+            (4, {"organisation": {"inn": "7700000004"},                                      # пара «уклонился»
+                 "supplier": {"collusion": {"evasion_pairs": [{"evaded_inn": "7700000001"}]}}}),
+            (5, {"organisation": {"inn": "7700000005"}, "customer": {"top_suppliers": [{}]}}),  # не связана
+            (6, None),
+        ]
+        self.assertEqual(eg.dependents(orgs, ["7700000001"]), [1, 2, 3, 4])
+        self.assertEqual(eg.dependents(orgs, []), [])
+
+
+class SettingsTest(unittest.TestCase):
+    """Ночная задача ЕГРЮЛ — до ежедневного прогона, с небольшим лимитом (CAPTCHA ФНС)."""
+
+    def test_nightly(self):
+        from configs import settings
+
+        self.assertLess(settings.EGRUL_NIGHTLY_HOUR, 5)
+        self.assertLessEqual(settings.EGRUL_NIGHTLY_LIMIT, 50)
+        self.assertTrue(settings.EGRUL_RECALC_ORGS)
+
+
 if __name__ == "__main__":
     unittest.main()
