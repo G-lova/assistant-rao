@@ -677,7 +677,8 @@ def bids_print_form(bids: Dict[str, Any], xmls: Sequence[Dict[str, Any]],
 
     Своя печатная форма протокола заявок — она. У итогового протокола электронного аукциона
     (``epProtocolEF2020Final``) печатной формы в ЕИС нет (на stage — ни у одного из 749): тогда — печатная форма
-    протокола подачи ценовых предложений той же закупки (``…SubmitOffers``; самая поздняя по дате, затем по id),
+    протокола подачи ценовых предложений той же закупки (``…SubmitOffers``; самый поздний по времени события ЕИС,
+    при равенстве — с большим id),
     в её паспорте те же предложения участников (:mod:`protocol_printform`).
 
     Args:
@@ -695,7 +696,13 @@ def bids_print_form(bids: Dict[str, Any], xmls: Sequence[Dict[str, Any]],
     submits = [x for x in xmls if SUBMIT_OFFERS_TAG in str(x.get("xml_tag") or "") and x.get("id")
                and forms.get(int(x["id"]))]
     if submits:
-        last = max(submits, key=lambda x: (str(x.get("exact_date") or ""), int(x["id"])))
+        # самый поздний — по времени события ЕИС, при равенстве — загруженный позже (как у дашборда, решение 26
+        # отчёта от 17.12.2026); дата выгрузки — только если события нет
+        def when(x: Dict[str, Any]) -> str:
+            ev = as_json(x.get("event")) or {}
+            return str(ev.get("event_at") or x.get("exact_date") or "")
+
+        last = max(submits, key=lambda x: (when(x), int(x["id"])))
         return {"print_form_file_id": forms[int(last["id"])], "print_form_kind": "submit_offers"}
     return {"print_form_file_id": None, "print_form_kind": None}
 
