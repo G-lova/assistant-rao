@@ -36,6 +36,8 @@ SQL_OPINIONS = """
     WHERE o.deleted_at IS NULL AND o.data IS NOT NULL AND o.data != CAST('[]' AS JSON)
       AND e.id = ?
 """
+# Ключевая ставка ЦБ для проверки калькулятора пеней отчётных форм (таблица портала, ставка — с даты updateDate)
+SQL_KEY_RATES = "SELECT rate, updateDate FROM bank_rate"
 AMBIGUITY_GAP = 0.1          # разница вероятностей двух лучших оценок, при которой оценка считается неоднозначной
 PRIMARY_ROLE, SUMMARY_ROLE = "expert", "raoExpert"      # users.role
 LAW_BY_TYPE = {4: "44-ФЗ", 5: "223-ФЗ"}      # expertises.type: 4 — 44-ФЗ, 5 — 223-ФЗ
@@ -102,7 +104,8 @@ def split_opinions(rows: List[dict], summary_opinion_id: Optional[int] = None) -
 
 def review_expertise(rows: List[dict], labels: Optional[Dict[str, str]] = None,
                      extra_issues: Optional[Dict[int, List[primary_review.Issue]]] = None,
-                     summary_opinion_id: Optional[int] = None) -> Dict[str, Any]:
+                     summary_opinion_id: Optional[int] = None,
+                     key_rates: Optional[List[tuple]] = None) -> Dict[str, Any]:
     """Оценивает первичные заключения экспертизы по итоговому сводному (чистая функция, без БД).
 
     Args:
@@ -111,6 +114,8 @@ def review_expertise(rows: List[dict], labels: Optional[Dict[str, str]] = None,
         extra_issues: Дополнительные дефекты по ``expert_id`` (замечания модели из :mod:`knowledge_store.primary_llm_review`);
             попадают в ``issues``, ``categories`` и комментарий.
         summary_opinion_id: Версия итогового заключения для сравнения (см. :func:`split_opinions`); ``None`` — последняя сохранённая.
+        key_rates: ``(дата, ставка %)`` ключевой ставки ЦБ (``bank_rate``) — проверка калькулятора пеней отчётных форм
+            (:func:`primary_review.check_penalty_calc`); ``None`` — без проверки ставки (формула проверяется).
 
     Returns:
         dict: ``expertise_id`` не входит (добавляет вызывающий); ``summary_expert_id``, ``summary_opinion_id`` и ``summary_updated_at`` (версия итогового заключения, с которой сравнивали; по ним портал определяет, что подсказка устарела), ``is_preliminary`` (``True``, если версия не была указана явно и взята последняя сохранённая), ``group``, ``shared_differences`` (критерии, по которым все первичные эксперты расходятся с итоговым одинаково — вероятно, решение сводного эксперта; в комментарии они не упоминаются и помечены ``shared`` в ``differences``) и ``reviews`` —
@@ -139,6 +144,8 @@ def review_expertise(rows: List[dict], labels: Optional[Dict[str, str]] = None,
             issues.append(method_issue)
         # анкетные факты и суммы неустойки отчётных документов: только в комментарий, в оценку не входят
         issues.extend(primary_review.compare_report_facts(row["data"], summary["data"], labels))
+        issues.extend(primary_review.check_penalty_calc(row["data"], summary["data"], key_rates or [],
+                                                        _day(row.get("updated_at")), labels))
         issues.extend((extra_issues or {}).get(int(row["expert_id"]), []))
         current = row.get("current_range")
         feats = primary_compare.features(row["data"], summary["data"], cmp, report)
@@ -225,6 +232,26 @@ def review_expertise(rows: List[dict], labels: Optional[Dict[str, str]] = None,
             "group": group, "shared_differences": shared_list, "reviews": reviews}
 
 
+def _day(value: Any) -> Optional["date"]:
+    """Дата из ``updated_at`` / ``updateDate`` (строка, datetime, Timestamp); не дата — ``None``."""
+    from datetime import date as _date
+
+    try:
+        return _date.fromisoformat(str(value)[:10]) if value not in (None, "") else None
+    except ValueError:
+        return None
+
+
+def parse_key_rates(rows: List[dict]) -> List[tuple]:
+    """Строки ``bank_rate`` → ``[(дата, ставка %)]`` (строки без даты или ставки пропускаются)."""
+    out = []
+    for r in rows:
+        d, v = _day(r.get("updateDate")), primary_review._number(r.get("rate"))
+        if d and v:
+            out.append((d, v))
+    return sorted(out)
+
+
 def _is_report_object(object_code: Any) -> Optional[bool]:
     """``True`` для объекта 7 (отчётные документы), ``False`` для прочих объектов, ``None`` — объект неизвестен."""
     try:
@@ -262,6 +289,17 @@ class PrimaryReviewPipeline:
         """
         df = await self.data_fetcher.fetch_async_expertise_data(SQL_OPINIONS, bindings=[self.expertise_id])
         return [] if df.empty else df.to_dict("records")
+
+    async def key_rates(self, rows: List[dict]) -> List[tuple]:
+        """Ключевая ставка ЦБ из ``bank_rate`` — только для отчётных документов; сбой — пустой список (без проверки ставки)."""
+        if not rows or _is_report_object(rows[0].get("object")) is False:
+            return []
+        try:
+            df = await self.data_fetcher.fetch_async_expertise_data(SQL_KEY_RATES, bindings=[])
+            return [] if df.empty else parse_key_rates(df.to_dict("records"))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Ключевая ставка (bank_rate) не прочитана: {exc}")
+            return []
 
     async def labels_for(self, rows: List[dict]) -> Dict[str, str]:
         """Названия критериев формы экспертизы из справочника хранилища знаний.
@@ -344,7 +382,7 @@ class PrimaryReviewPipeline:
             raise PrimaryReviewError(404, "Заключения по экспертизе не найдены")
         extra = await self.llm_issues(rows) if with_llm else None
         result = review_expertise(rows, await self.labels_for(rows), extra_issues=extra,
-                                  summary_opinion_id=self.summary_opinion_id)
+                                  summary_opinion_id=self.summary_opinion_id, key_rates=await self.key_rates(rows))
         logger.info(f"Оценка первичных экспертов expertise_id={self.expertise_id}: {len(result['reviews'])} заключений")
         return {"expertise_id": self.expertise_id, **result}
 

@@ -1,5 +1,6 @@
 """Тесты проверок первичного заключения (knowledge_store.primary_review)."""
 import unittest
+from datetime import date
 
 from knowledge_store import primary_review as pr
 
@@ -123,3 +124,47 @@ class FindTestExpertsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KeyRateCheckTest(unittest.TestCase):
+    """Калькулятор пеней по ключевой ставке ЦБ (bank_rate, 17.12.2026)."""
+
+    RATES = [(date(2025, 12, 22), 16.0), (date(2026, 2, 16), 15.5), (date(2026, 3, 23), 15.0),
+             (date(2026, 4, 27), 14.5), (date(2026, 6, 22), 14.25), (date(2026, 7, 27), 14.0)]
+
+    def calc(self, **kw):
+        """Отчётные данные поставки с калькулятором (цена 300 000, исполнено 0, 10 дней, 14 %)."""
+        base = {"field1_3": [], "field5_1_11": True, "field5_1_0": 10, "field5_1_1": 14, "field5_1_2": 300000,
+                "field5_1_3": "0", "field5_1_4": 1400.0}
+        return {**base, **kw}
+
+    def test_ok(self):
+        self.assertEqual(pr.check_penalty_calc(self.calc(), self.calc(), self.RATES, date(2026, 9, 1)), [])
+
+    def test_rate_from_delay_period_is_allowed(self):
+        # просрочка 60 дней до 01.08.2026 захватывает 14,25 %
+        data = self.calc(field5_1_0=60, field5_1_1=14.25, field5_1_4=round(300000 * 0.1425 / 300 * 60, 2))
+        self.assertEqual(pr.check_penalty_calc(data, self.calc(), self.RATES, date(2026, 8, 1)), [])
+
+    def test_wrong_rate(self):
+        data = self.calc(field5_1_1=16, field5_1_4=1600.0)
+        got = pr.check_penalty_calc(data, self.calc(), self.RATES, date(2026, 9, 1))
+        self.assertEqual([i.code for i in got], ["KEY_RATE_MISMATCH"])
+        # итоговое заключение с той же ставкой — не ошибка первичного
+        self.assertEqual(pr.check_penalty_calc(data, data, self.RATES, date(2026, 9, 1)), [])
+
+    def test_formula(self):
+        got = pr.check_penalty_calc(self.calc(field5_1_4=2000), self.calc(), self.RATES, date(2026, 9, 1))
+        self.assertEqual([i.code for i in got], ["PENALTY_FORMULA"])
+        self.assertEqual(got[0].severity, pr.MINOR)
+
+    def test_not_required_or_no_rates(self):
+        self.assertEqual(pr.check_penalty_calc(self.calc(field5_1_11=False, field5_1_4=5), self.calc(),
+                                               self.RATES, date(2026, 9, 1)), [])
+        self.assertEqual(pr.check_penalty_calc(self.calc(field5_1_1=16, field5_1_4=1600.0), self.calc(), [], None), [])
+
+    def test_parse_rates(self):
+        from conclusion.primary_review_pipeline import parse_key_rates
+
+        rows = [{"rate": "14.25", "updateDate": "2026-06-22"}, {"rate": None, "updateDate": "2026-07-27"}]
+        self.assertEqual(parse_key_rates(rows), [(date(2026, 6, 22), 14.25)])
