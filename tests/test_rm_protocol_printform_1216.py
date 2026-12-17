@@ -130,6 +130,11 @@ class BidsPrintFormTest(unittest.TestCase):
                          {"print_form_file_id": 29840, "print_form_kind": "submit_offers"})
         self.assertEqual(cp.bids_print_form({"xml_id": 100}, xmls, {**forms, 100: 30000}),
                          {"print_form_file_id": 30000, "print_form_kind": "protocol"})
+        # два протокола подачи предложений: позднее по времени события, хотя выгружен раньше
+        two = xmls + [{"id": 95, "xml_tag": "epProtocolEF2020SubmitOffers", "exact_date": "2026-08-05",
+                       "event": {"event_at": "2026-08-06T15:00:00"}}]
+        two[1] = {**two[1], "event": {"event_at": "2026-08-06T12:00:00"}}
+        self.assertEqual(cp.bids_print_form({"xml_id": 100}, two, {**forms, 95: 29900})["print_form_file_id"], 29900)
         self.assertEqual(cp.bids_print_form({"xml_id": 100}, xmls[:1], forms),
                          {"print_form_file_id": None, "print_form_kind": None})
 
