@@ -331,7 +331,10 @@ def hash_part(signals: Dict[str, Any]) -> Optional[List[Any]]:
     конкурентные закупки (и модель заново писала бы резюме)."""
     part = []
     if signals.get("cover"):
-        part.append(["cover", signals["cover"]["drop_pct"], signals["cover"]["admitted"]])
+        # печатная форма протокола для ссылки из «Заявок» (17.12.2026): закупки с признаком пересчитываются один раз
+        # и получают ссылку; остальные — при обычном пересчёте (до того дашборд ищет печатную форму сам)
+        pf = (signals.get("bids") or {}).get("print_form_file_id")
+        part.append(["cover", signals["cover"]["drop_pct"], signals["cover"]["admitted"]] + ([pf] if pf else []))
     if signals.get("evasion_pair"):
         part.append(["evasion", signals["evasion_pair"]["evaded_inn"]])
     return part or None
