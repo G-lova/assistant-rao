@@ -853,6 +853,50 @@ def registry_risks(matches: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
              "source": "registry"} for m in matches]
 
 
+def clause_risks(clause: Optional[Dict[str, Any]], p: Dict[str, Any], settings: Any) -> List[Dict[str, Any]]:
+    """PROC-013: закупка 223-ФЗ по положению о закупке, не обновлённому после Закона № 398-ФЗ (17.12.2026).
+
+    Положение, не приведённое в соответствие с 223-ФЗ в редакции Закона от 16.12.2026 № 398-ФЗ до 01.03.2027,
+    считается неразмещённым (ст. 5 закона), и заказчик должен применять 44-ФЗ (ч. 5.1 ст. 8 223-ФЗ). Риск — если
+    извещение размещено не раньше ``CLAUSE_398_FROM``, а действующая на его дату редакция положения заказчика
+    утверждена (и применяется) раньше ``CLAUSE_398_LAW_DATE``. Это признак, а не нарушение: старая редакция могла
+    не противоречить новым нормам.
+
+    Args:
+        clause: Положение заказчика на дату извещения (``TypalRepo.customer_clause``); ``None`` — не найдено.
+        p: Паспорт закупки (``fz``, ``dates.published``).
+        settings: ``CLAUSE_398_ENABLED``, ``CLAUSE_398_FROM``, ``CLAUSE_398_LAW_DATE``.
+
+    Returns:
+        List[Dict[str, Any]]: Ноль или один риск.
+    """
+    if not clause or p.get("fz") != 223 or not getattr(settings, "CLAUSE_398_ENABLED", True):
+        return []
+    published = as_date(str((p.get("dates") or {}).get("published") or "")[:10])
+    since = as_date(getattr(settings, "CLAUSE_398_FROM", "2027-03-01"))
+    law = as_date(getattr(settings, "CLAUSE_398_LAW_DATE", "2026-12-16"))
+    if not published or published < since:
+        return []
+    # дата редакции — поздняя из «утверждено» и «применяется с»: обе раньше закона — редакция старая
+    edition = max([d for d in (as_date(str(clause.get(k) or "")[:10]) for k in ("approve_date", "use_for_base_date")) if d],
+                  default=None)
+    if edition is None or edition >= law:
+        return []
+    kind = {"customer": "собственное положение", "typal": "типовое положение"}.get(clause.get("clause_type"), "положение")
+    return [{"rule_id": "PROC-013", "title": risk_catalog.title("PROC-013"),
+             "description": f"Закупка с извещением от {published.isoformat()} проведена по редакции положения о закупке "
+                            f"от {edition.isoformat()} ({kind}, рег. № {clause.get('registration_number')}, версия "
+                            f"{clause.get('version')}): после Закона от 16.12.2026 № 398-ФЗ редакция не обновлялась",
+             "level": 0.6, "confidence": 0.7, "law": None,
+             "evidence": [{"src": f"clause:{clause.get('registration_number')}:{clause.get('version')}",
+                           "registration_number": clause.get("registration_number"), "version": clause.get("version"),
+                           "clause_type": clause.get("clause_type"), "approve_date": clause.get("approve_date"),
+                           "use_for_base_date": clause.get("use_for_base_date"), "url": clause.get("url_eis")}],
+             "verification_needed": ["Проверить, соответствует ли редакция положения 223-ФЗ в редакции Закона № 398-ФЗ "
+                                     "(неустойка по договорам с СМП, сроки аукциона, порог запроса котировок)"],
+             "source": "clause"}]
+
+
 def _as_day(v: Any) -> Optional[date]:
     """Дата из даты/времени РНП (``2026-07-03 10:00:00.000`` → ``date``)."""
     return as_date(str(v)[:10]) if v not in (None, "") else None
@@ -1282,7 +1326,8 @@ def build_contract_analysis(*, card: Dict[str, Any], files: Sequence[Dict[str, A
                             settings: Any = None, supplier_counts: Optional[Dict[str, int]] = None,
                             rnp: Sequence[Dict[str, Any]] = (),
                             checks: Sequence[Dict[str, Any]] = (), on: Optional[date] = None,
-                            bids: Sequence[Dict[str, Any]] = ()) -> Dict[str, Any]:
+                            bids: Sequence[Dict[str, Any]] = (),
+                            clause: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Собирает ``ai_analysis`` закупки/контракта без модели (резюме добавляет анализатор).
 
     Args:
@@ -1345,7 +1390,8 @@ def build_contract_analysis(*, card: Dict[str, Any], files: Sequence[Dict[str, A
         cover, rule_values_risks(values), f_risks, event_risks(xmls), registry_risks(matches), rnp_risks(rnp_found), dataset_risks(p),
         favourite_risks(p, fav), purchase_profiles.execution_risks(execution, settings),
         control_checks.check_risks(checks, p.get("purchase_number"), (p.get("customer") or {}).get("inn"), settings),
-        consistency_risks(cons), completeness_risks(comp, settings.COMPLETENESS_RISK), fz=fz)
+        consistency_risks(cons), completeness_risks(comp, settings.COMPLETENESS_RISK),
+        clause_risks(clause, p, settings), fz=fz)
     risks = drop_same_quote(risks, confirmed, dropped)
     prof = profile(risks, previous_score, confirmed, settings.CONFIRMED_WEIGHT, tuple(settings.SCORE_ZONES),
                    settings.SCORE_DECAY, settings.AI_UNCONFIRMED_WEIGHT)

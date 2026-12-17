@@ -266,6 +266,39 @@ class ContractAnalyzer:
             logger.warning(f"Даты появления записей реестра 19.28 не прочитаны: {type(e).__name__}: {e}")
             return black
 
+    async def _clauses(self, by: Dict[int, Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
+        """Положения о закупке заказчиков 223-ФЗ на дату извещения — для риска PROC-013 (17.12.2026).
+
+        Запрашиваются только закупки 223-ФЗ с извещением не раньше ``CLAUSE_398_FROM``; положения лежат в наших
+        таблицах типовых положений (``rm_typal_clauses``). Сбой (нет таблиц, нет пула) — без риска.
+
+        Returns:
+            Dict[int, Dict[str, Any]]: ``id карточки → положение`` (``TypalRepo.customer_clause``).
+        """
+        if not getattr(settings, "CLAUSE_398_ENABLED", True) or getattr(self.repo, "pool", None) is None:
+            return {}
+        since = str(getattr(settings, "CLAUSE_398_FROM", "2027-03-01"))
+        out: Dict[int, Dict[str, Any]] = {}
+        try:
+            from risk_monitoring.typal_clauses import TypalRepo
+
+            typal = TypalRepo(self.repo.pool)
+            for cid, item in by.items():
+                card = item["card"]
+                if risk_catalog.normalize_fz(card.get("fz_type")) != 223:
+                    continue
+                ds = cp.as_json(card.get("dataset")) or {}
+                published = str(((ds.get("izvejenie") or {}).get("dt")) or "")[:10]
+                inn = str(((ds.get("owner") or {}).get("zak_inn")) or "").strip()
+                if not inn or not published or published < since:
+                    continue
+                found = await typal.customer_clause(inn, ((ds.get("owner") or {}).get("zak_kpp")) or None, published)
+                if found:
+                    out[cid] = found
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"Положения заказчиков для PROC-013 не прочитаны: {type(e).__name__}: {e}")
+        return out
+
     async def _fill_xml_from_internal(self, xmls: List[Dict[str, Any]]) -> None:
         """XML без результата во внешней БД получают событие, резюме и риски из нашего хранилища."""
         missing = [int(x["id"]) for x in xmls if x.get("rm_status") != "completed"]
@@ -399,6 +432,8 @@ class ContractAnalyzer:
             async with progress.step("повторное чтение данных закупок после анализа документов"):
                 data = await self._load(ids)   # результаты документов — во внешней БД или у нас
         by = self._group(data)
+        # положения заказчиков 223-ФЗ на дату извещения — риск PROC-013 (Закон № 398-ФЗ, 17.12.2026)
+        self.clauses = await self._clauses(by)
         # прошлые результаты закупок — для событий риска и даты первого выявления (затухание)
         self.previous = await self._internal("contract", ids)
         self.history_origins = await history_origins(self.repo, self.env, ids)
@@ -456,7 +491,8 @@ class ContractAnalyzer:
                                            supplier_counts=supplier_counts,
                                            rnp=getattr(self, "rnp_by_inn", {}).get(inn, []),
                                            checks=getattr(self, "checks", []),
-                                           bids=(getattr(self, "bids", None) or {}).get(cid, []))
+                                           bids=(getattr(self, "bids", None) or {}).get(cid, []),
+                                           clause=(getattr(self, "clauses", None) or {}).get(cid))
         h = built.pop("input_hash")
         from risk_monitoring import risk_decisions
 
