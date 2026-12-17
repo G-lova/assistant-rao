@@ -128,6 +128,22 @@ class OrgAnalyzer:
         # длинные списки id — частями (08.12.2026: 422 «sql не длиннее 65 535 символов» на 33 080 файлах)
         return await rm_sql.fetch_rows(self.data_fetcher, name, head=head, conv=_none, **lists)
 
+    def _arbitration(self, sec: Dict[str, Any], inn: str, role: str, contracts: List[Dict[str, Any]]) -> None:
+        """Блок ``arbitration`` секции (арбитражные дела КАД, 17.12.2026): ИНН проверялся в КАД или дела нашлись
+        проверками его контрагентов (``coverage = partial``).
+
+        Признаки блока на калибровке и в балл не входят (``in_score = false``).
+        """
+        check = (getattr(self, "arbitraj_checks", None) or {}).get(inn)
+        cases = (getattr(self, "arbitraj", None) or {}).get(inn, [])
+        if not check and not cases:
+            return
+        from risk_monitoring import arbitraj
+
+        block = arbitraj.section(inn, role, cases, check, contracts, settings)
+        if block:
+            sec["arbitration"] = block
+
     async def _safe_query(self, name: str, head: List[Any] = (), **lists: List[Any]) -> List[Dict[str, Any]]:
         """Запрос, сбой которого не останавливает анализ."""
         try:
@@ -241,6 +257,22 @@ class OrgAnalyzer:
                     self.egrul = await self.repo.egrul_profiles(self.env)
                 except Exception as e:  # noqa: BLE001
                     logger.warning(f"Выписки ЕГРЮЛ не прочитаны: {type(e).__name__}: {e}")
+            # арбитражные дела (модуль КАД портала, 17.12.2026): блок arbitration; нет таблиц / ошибка — без блока
+            self.arbitraj, self.arbitraj_checks = {}, {}
+            if getattr(settings, "ARBITRAJ_ENABLED", False):
+                from risk_monitoring import arbitraj
+
+                try:
+                    # своя переменная: since выше — начало окна профиля
+                    arb_since = (date.today() - timedelta(days=365 * int(settings.ARBITRAJ_YEARS))).isoformat()
+                    self.arbitraj_checks = arbitraj.checks_by_inn(await self._query("arbitraj_checks.sql"))
+                    if self.arbitraj_checks:
+                        self.arbitraj = arbitraj.by_inn(arbitraj.normalize(
+                            await self._query("arbitraj_cases.sql", [arb_since]),
+                            await self._query("arbitraj_acts.sql")))
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"Арбитражные дела не прочитаны: {type(e).__name__}: {e}")
+                    self.arbitraj, self.arbitraj_checks = {}, {}
             if until:
                 customer_contracts = [c for c in customer_contracts if str(c.get("date_public") or "")[:10] <= until]
                 supplier_contracts = [c for c in supplier_contracts if str(c.get("date_public") or "")[:10] <= until]
@@ -312,6 +344,7 @@ class OrgAnalyzer:
                                                        getattr(self, "checks", []), t["inn"],
                                                        [c.get("number") for c in mine]),
                                                    egrul_profiles=getattr(self, "egrul", None), inn=t["inn"])
+                self._arbitration(sec, t["inn"], "customer", mine)
                 progress.note(f"заказчик: закупок {len(mine)}, рисков {len(sec['risks'])}, балл {sec['score']}")
                 async with progress.step("резюме заказчика"):
                     sec["resume"] = await self._resume("customer", name, sec)
@@ -329,6 +362,7 @@ class OrgAnalyzer:
                                                    (prev.get("supplier") or {}).get("score"), rnp=sup_rnp,
                                                    complaint_items=filed,
                                                    egrul_profiles=getattr(self, "egrul", None))
+                self._arbitration(sec, t["inn"], "supplier", mine)
                 progress.note(f"поставщик: контрактов {len(mine)}, рисков {len(sec['risks'])}, балл {sec['score']}")
                 async with progress.step("резюме поставщика"):
                     sec["resume"] = await self._resume("supplier", name, sec)

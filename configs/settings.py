@@ -949,3 +949,11 @@ EGRUL_NIGHTLY_LIMIT = 20
 EGRUL_RECALC_ORGS = True
 EGRUL_RECALC_CHUNK = 200       # организаций в одной задаче rm_analyze_orgs_task (лимит задачи — 55 мин)
 EGRUL_RECALC_USE_LLM = True
+
+# Арбитражные дела (модуль КАД портала, таблицы arbitraj_*, 17.12.2026): блок arbitration в секциях customer /
+# supplier профиля организации. Блок есть, только если ИНН проверялся в КАД. Признаки — на калибровке (в балл не входят)
+ARBITRAJ_ENABLED = True
+ARBITRAJ_YEARS = 3              # окно дел по дате регистрации
+ARBITRAJ_SIGNAL_MIN = 2         # признак: не меньше N дел, где организация — ответчик по иску контрагента системы
+ARBITRAJ_ITEMS_MAX = 20         # дел в списке блока (сводка — по всем)
+ARBITRAJ_SUBJECT_MAX = 300      # символов предмета спора в списке
