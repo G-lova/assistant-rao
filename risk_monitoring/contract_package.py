@@ -844,8 +844,11 @@ def registry_risks(matches: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
              "description": f"Поставщик в реестре лиц, привлечённых по ст. 19.28 КоАП РФ (дело {m.get('deal_number')}, "
                             f"с {str(m.get('date_begin'))[:10]})",
              "level": 0.9, "confidence": 1.0, "law": None,
+             # first_seen — когда запись появилась в файле реестра ЕИС (rgp_*, 17.12.2026); None — была в первом
+             # загруженном файле, дата появления неизвестна
              "evidence": [{"src": f"black_list:{m.get('id')}", "deal_number": m.get("deal_number"),
-                           "date_begin": str(m.get("date_begin"))[:10], "sud": m.get("sud")}],
+                           "date_begin": str(m.get("date_begin"))[:10], "sud": m.get("sud"),
+                           "first_seen": m.get("first_seen"), "registry_as_of": m.get("registry_as_of")}],
              "verification_needed": ["Проверить, распространяется ли запрет на дату заключения контракта"],
              "source": "registry"} for m in matches]
 
@@ -1348,6 +1351,12 @@ def build_contract_analysis(*, card: Dict[str, Any], files: Sequence[Dict[str, A
                    settings.SCORE_DECAY, settings.AI_UNCONFIRMED_WEIGHT)
     forms = print_forms_by_xml(files)
     events = events_feed(xmls, print_forms=forms)
+    from risk_monitoring import registry_1928
+
+    # включение поставщика в реестр 19.28 после заключения контракта — событие ленты (17.12.2026)
+    reg_events = registry_1928.contract_events(black, p["supplier"].get("inn"), as_date(p["dates"]["contract"]))
+    if reg_events:
+        events = sorted(events + reg_events, key=lambda e: str(e.get("event_at") or ""), reverse=True)
     if coll and isinstance(coll.get("bids"), dict) and coll["bids"].get("xml_id"):
         # печатная форма протокола заявок — ссылка из блока «Заявки» на паспорт документа (16.12.2026)
         coll["bids"].update(bids_print_form(coll["bids"], xmls, forms))
@@ -1386,7 +1395,9 @@ def build_contract_analysis(*, card: Dict[str, Any], files: Sequence[Dict[str, A
         "confirmed_codes": sorted(confirmed),
         "rejected_codes": sorted(rejected),
         "input_hash": input_hash(p, [(r["rule_id"], r.get("level"), r.get("confidence")) for r in risks],
-                                 [e.get("xml_id") for e in events], sorted(confirmed), RESULT_FORMAT,
+                                 # событие реестра 19.28 без XML — по id записи реестра (17.12.2026)
+                                 [e.get("xml_id") or f"reg:{e.get('black_list_id')}" for e in events],
+                                 sorted(confirmed), RESULT_FORMAT,
                                  *_dated_exclusions(values, p),
                                  *([c] if (c := collusion.hash_part(coll)) else [])),
     }

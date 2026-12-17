@@ -25,7 +25,7 @@ import asyncio
 import json
 import re
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from configs.config import Config
@@ -517,6 +517,15 @@ def summary_facts(s: Dict[str, Any]) -> List[str]:
         if ev["total"]:
             types = "; ".join(f"{k} — {v}" for k, v in list(ev["by_type"].items())[:6])
             facts.append(f"Событий ЕИС по ним: {ev['total']} ({types}).")
+    reg = s.get("registry_1928") or {}
+    st = reg.get("status") or {}
+    if st.get("known") and st.get("stale"):
+        facts.append(f"Реестр 19.28 КоАП не обновлялся {st.get('days_since')} дн. (последний файл ЕИС от "
+                     f"{st.get('publication_date')})" + (f": {st['last_error']}" if st.get("last_error") else "")
+                     + " — совпадения с реестром могут быть неполными.")
+    for e in (reg.get("new") or [])[:5]:
+        facts.append(f"В реестр 19.28 КоАП включён поставщик {e.get('name')} (ИНН {e.get('inn')}, дело "
+                     f"{e.get('deal_number')}, с {e.get('date_begin')}): закупок системы с ним {len(e['contracts'])}.")
     if c.get("red"):
         facts.append(f"В красной зоне (всего {c['by_zone']['red']}): " + "; ".join(
             f"закупка {i['purchase_number']}, {i['customer']} — балл {_sc(i['score'])}"
@@ -1080,6 +1089,43 @@ class DailyRun:
 
         return ArchiveCache(CloudStorageParser(self.http_manager, None))
 
+    async def _registry_day(self, d: str) -> Dict[str, Any]:
+        """Реестр 19.28 за дату прогона (17.12.2026): свежесть и новые записи по поставщикам системы.
+
+        Новые — впервые появившиеся в файле реестра ЕИС с датой публикации ``d``; их поставщики ищутся среди
+        закупок системы, эти закупки добавляются к пересчёту (REG-001 на дату контракта, событие RGP-001).
+
+        Returns:
+            Dict[str, Any]: ``block`` (``status``, ``new`` — записи с ``contracts``) и ``contract_ids``.
+        """
+        from risk_monitoring import registry_1928
+
+        try:
+            st_rows = await self._query("rgp_status.sql")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"Свежесть реестра 19.28 не прочитана: {type(e).__name__}: {e}")
+            return {"block": {"status": {"known": False}, "new": []}, "contract_ids": []}
+        st = registry_1928.status(st_rows[0] if st_rows else None, today=date.fromisoformat(d) + timedelta(days=1),
+                                  stale_days=int(getattr(settings, "RGP_STALE_DAYS", 3)))
+        new: List[Dict[str, Any]] = []
+        ids: List[int] = []
+        if getattr(settings, "RGP_NEW_TO_DAILY", True) and st.get("known"):
+            try:
+                new = registry_1928.new_entries(await self._query("rgp_new_entries.sql", [d, d]),
+                                                st.get("first_publication_date"))
+                inns = sorted({e["inn"] for e in new if e["inn"]})
+                rows = await self._query("contracts_by_supplier_inn.sql", inns=inns) if inns else []
+                by_inn: Dict[str, List[int]] = {}
+                for r in rows:
+                    by_inn.setdefault(str(r.get("supplier_inn") or "").strip(), []).append(int(r["id"]))
+                new = [{**e, "contracts": sorted(by_inn.get(e["inn"], []))} for e in new]
+                ids = sorted({i for e in new for i in e["contracts"]})
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"Новые записи реестра 19.28 не прочитаны: {type(e).__name__}: {e}")
+        # в сводку — только записи по поставщикам системы (остальные к закупкам системы не относятся)
+        return {"block": {"status": st, "new": [e for e in new if e["contracts"]], "new_total": len(new)},
+                "contract_ids": ids}
+
     async def _nearest(self, d: str, days: int = 7) -> List[Dict[str, Any]]:
         """Выгрузки ЕИС в окне ±``days`` дней (когда за дату XML нет: дата — это ``exact_date`` выгрузки, а не дата
         публикации документов)."""
@@ -1131,6 +1177,11 @@ class DailyRun:
                 linked += [int(r["id"]) for r in await self._query("link_by_number.sql", nums=nums[i:i + 500])]
             scope["check_contracts"] = len(set(linked) - set(card_ids))
             card_ids = sorted(set(card_ids) | set(linked))
+        # реестр 19.28 (17.12.2026): свежесть и новые записи по поставщикам системы — их закупки пересчитываются
+        registry = await self._registry_day(d)
+        if registry.get("contract_ids"):
+            scope["registry_contracts"] = len(set(registry["contract_ids"]) - set(card_ids))
+            card_ids = sorted(set(card_ids) | set(registry["contract_ids"]))
         scope["contracts"] = len(card_ids)
         scope["xml_unlinked"] = sum(1 for c in xml_cards.values() if c is None)
         cards = {int(r["id"]): r for r in await self._query("daily_cards.sql", ids=card_ids)} if card_ids else {}
@@ -1196,6 +1247,7 @@ class DailyRun:
                                 changed=changed, events=events, xml_cards=xml_cards, customers=org_results,
                                 suppliers=sup_results,
                                 scope=scope, stages=self.stages)
+        summary["registry_1928"] = registry.get("block") or {"status": {"known": False}, "new": []}
         if defer:
             carry_org_blocks(summary, self.__dict__.get("prev_summary") or {})
         resume, used_llm = default_resume(summary), False

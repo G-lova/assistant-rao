@@ -469,6 +469,12 @@ DAILY_REFRESH_ENABLED = True
 DAILY_REFRESH_HOUR = 2
 DAILY_REFRESH_MINUTE = 47
 DAILY_REFRESH_DAYS_BACK = 1            # за какой день: 1 — вчера
+
+# Реестр 19.28 КоАП (загрузки портала rgp_*, 17.12.2026): реестр без удачной загрузки дольше N дней — пометка в
+# сводке дня; новые записи по поставщикам системы (впервые в файле реестра ЕИС с датой публикации = дате прогона)
+# — пересчёт их закупок в ежедневном прогоне и событие RGP-001 в ленте закупки
+RGP_STALE_DAYS = 3
+RGP_NEW_TO_DAILY = True
 DAILY_ENVIRONMENT = ENVIRONMENT         # окружение текущей установки (APP_ENV)
 DAILY_PUSH = True                      # записывать результаты этапов во внешнюю БД
 # Сводка — и в risk_monitoring_daily_runs (POST /api/risk-monitoring/daily-runs, ТЗ 09.10.2026); у нас — всегда

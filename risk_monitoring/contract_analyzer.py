@@ -247,6 +247,25 @@ class ContractAnalyzer:
                 out[int(f["id"])] = row["text"]
         return out
 
+    async def _registry_dates(self, black: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Дата появления записей реестра 19.28 в файле реестра ЕИС (загрузки портала ``rgp_*``, 17.12.2026).
+
+        Нет таблиц загрузок или ошибка — записи как есть (``first_seen`` не заполняется): REG-001 от этого не зависит.
+        """
+        from risk_monitoring import registry_1928
+
+        try:
+            st = await self._query("rgp_status.sql")
+            first = await self._query("rgp_first_seen.sql", inns=sorted({str(b.get("inn")) for b in black}))
+            row = st[0] if st else {}
+            merged = registry_1928.merge_first_seen(black, first, row.get("first_publication_date"))
+            # дата последнего файла реестра ЕИС — оговорка «реестр на дату …» в доказательстве REG-001
+            as_of = str(row.get("publication_date") or "")[:10] or None
+            return [{**b, "registry_as_of": as_of} for b in merged]
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"Даты появления записей реестра 19.28 не прочитаны: {type(e).__name__}: {e}")
+            return black
+
     async def _fill_xml_from_internal(self, xmls: List[Dict[str, Any]]) -> None:
         """XML без результата во внешней БД получают событие, резюме и риски из нашего хранилища."""
         missing = [int(x["id"]) for x in xmls if x.get("rm_status") != "completed"]
@@ -305,6 +324,8 @@ class ContractAnalyzer:
         decisions = await self._safe_query("risk_decisions.sql", ids=ids)
         inns = sorted({str(i) for i in ((cp.as_json(c.get("dataset")) or {}).get("supplier", {}).get("post_inn") for c in cards) if i})
         black = await self._safe_query("black_list.sql", inns=inns) if inns else []
+        if black:
+            black = await self._registry_dates(black)
         rnp = await self._safe_query("rnp_entries.sql", inns=inns) if inns else []
         supplier_counts = await self._supplier_counts(cards)
         return {"cards": cards, "files": files, "xmls": xmls, "rules": rules, "statuses": statuses_rows, "black": black, "rnp": rnp,
