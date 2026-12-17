@@ -668,6 +668,38 @@ def print_forms_by_xml(files: Sequence[Dict[str, Any]]) -> Dict[int, int]:
     return {xid: key[1] for xid, key in best.items()}
 
 
+SUBMIT_OFFERS_TAG = "SubmitOffers"
+
+
+def bids_print_form(bids: Dict[str, Any], xmls: Sequence[Dict[str, Any]],
+                    forms: Dict[int, int]) -> Dict[str, Any]:
+    """Печатная форма для ссылки из блока «Заявки» (17.12.2026).
+
+    Своя печатная форма протокола заявок — она. У итогового протокола электронного аукциона
+    (``epProtocolEF2020Final``) печатной формы в ЕИС нет (на stage — ни у одного из 749): тогда — печатная форма
+    протокола подачи ценовых предложений той же закупки (``…SubmitOffers``; самая поздняя по дате, затем по id),
+    в её паспорте те же предложения участников (:mod:`protocol_printform`).
+
+    Args:
+        bids: Блок ``collusion.bids`` (``xml_id`` протокола заявок).
+        xmls: XML закупки (``contract_xml.sql``: ``id``, ``xml_tag``, ``exact_date``).
+        forms: :func:`print_forms_by_xml`.
+
+    Returns:
+        Dict[str, Any]: ``print_form_file_id`` (или ``None``) и ``print_form_kind``: ``protocol`` — своя печатная
+        форма, ``submit_offers`` — протокола подачи ценовых предложений (подсказка у ссылки может это назвать).
+    """
+    own = forms.get(int(bids["xml_id"]))
+    if own:
+        return {"print_form_file_id": own, "print_form_kind": "protocol"}
+    submits = [x for x in xmls if SUBMIT_OFFERS_TAG in str(x.get("xml_tag") or "") and x.get("id")
+               and forms.get(int(x["id"]))]
+    if submits:
+        last = max(submits, key=lambda x: (str(x.get("exact_date") or ""), int(x["id"])))
+        return {"print_form_file_id": forms[int(last["id"])], "print_form_kind": "submit_offers"}
+    return {"print_form_file_id": None, "print_form_kind": None}
+
+
 def events_feed(xmls: Sequence[Dict[str, Any]], limit: int = 50,
                 print_forms: Optional[Dict[int, int]] = None) -> List[Dict[str, Any]]:
     """Лента событий закупки по всем версиям XML (новые — первыми).
@@ -1311,7 +1343,7 @@ def build_contract_analysis(*, card: Dict[str, Any], files: Sequence[Dict[str, A
     events = events_feed(xmls, print_forms=forms)
     if coll and isinstance(coll.get("bids"), dict) and coll["bids"].get("xml_id"):
         # печатная форма протокола заявок — ссылка из блока «Заявки» на паспорт документа (16.12.2026)
-        coll["bids"]["print_form_file_id"] = forms.get(int(coll["bids"]["xml_id"]))
+        coll["bids"].update(bids_print_form(coll["bids"], xmls, forms))
     files_brief = [{"file_id": f.get("id"), "file_name": f.get("file_name"), "detected_type": f.get("detected_type"),
                     "total_doc_risk": num(f.get("total_doc_risk")), "analyzed": f.get("rm_status") == "completed",
                     "superseded": bool(f.get("superseded_by")), "source": f.get("source")} for f in files]

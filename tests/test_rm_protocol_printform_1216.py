@@ -118,5 +118,21 @@ class PrintFormLinksTest(unittest.TestCase):
         self.assertEqual({e["xml_id"]: e["print_form_file_id"] for e in feed}, {5: 10, 7: None})
 
 
+class BidsPrintFormTest(unittest.TestCase):
+    """У итогового протокола аукциона печатной формы нет — ссылка на протокол подачи предложений (17.12.2026)."""
+
+    def test_fallback(self):
+        xmls = [{"id": 100, "xml_tag": "epProtocolEF2020Final", "exact_date": "2026-08-07"},
+                {"id": 90, "xml_tag": "epProtocolEF2020SubmitOffers", "exact_date": "2026-08-06"},
+                {"id": 80, "xml_tag": "epNotificationEF2020", "exact_date": "2026-07-29"}]
+        forms = {90: 29840, 80: 29700}
+        self.assertEqual(cp.bids_print_form({"xml_id": 100}, xmls, forms),
+                         {"print_form_file_id": 29840, "print_form_kind": "submit_offers"})
+        self.assertEqual(cp.bids_print_form({"xml_id": 100}, xmls, {**forms, 100: 30000}),
+                         {"print_form_file_id": 30000, "print_form_kind": "protocol"})
+        self.assertEqual(cp.bids_print_form({"xml_id": 100}, xmls[:1], forms),
+                         {"print_form_file_id": None, "print_form_kind": None})
+
+
 if __name__ == "__main__":
     unittest.main()
