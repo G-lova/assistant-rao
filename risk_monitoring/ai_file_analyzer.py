@@ -60,6 +60,11 @@ EMBED_CHUNK_TOKENS = 800
 LLM_CHUNK_TOKENS = 10000
 MAX_ATTEMPTS = 3
 
+
+def is_unavailable_error(error: Any) -> bool:
+    """Ошибка анализа — недоступность файла (``download_failed: …``), а не сбой разбора или модели."""
+    return str(error or "").startswith("download_failed")
+
 SIMILAR_MIN_SIMILARITY = 0.85
 SIMILAR_LIMIT = 10
 NEAR_DUPLICATE_COVERAGE = 0.9
@@ -316,7 +321,8 @@ class AIFileAnalyzer:
     """
 
     def __init__(self, http_manager: Any, environment: str, repo: Any, push_results: bool = True,
-                 force: bool = False, recompute: bool = False, concurrency: int = 3, run_cache: Any = None):
+                 force: bool = False, recompute: bool = False, concurrency: int = 3, run_cache: Any = None,
+                 retry_unavailable: bool = False):
         """Создаёт компоненты конвейера (LLM, ридер, экстракторы, API внешней БД, эмбеддинги).
 
         ``run_cache`` (``risk_monitoring.run_cache.RunCache``) — общий кэш прогона: XML, их предыдущие версии,
@@ -341,6 +347,9 @@ class AIFileAnalyzer:
         self.push_results = push_results
         self.force = force
         self.recompute = recompute
+        # 19.12.2026: файлы с ошибкой download_failed берутся ещё раз сверх MAX_ATTEMPTS (одна попытка) — не force:
+        # готовые анализы не переделываются, поэтому доступно и на проде
+        self.retry_unavailable = retry_unavailable
         self.data_fetcher = DataFetcher(db.url, db.headers, http_manager)
         from risk_monitoring.run_cache import RunCache
 
@@ -754,8 +763,13 @@ class AIFileAnalyzer:
             elif own:
                 return await self._reuse_internal(file_id, stored)
             if row.get("rm_status") == "failed" and attempt > MAX_ATTEMPTS:
-                progress.note(f"исчерпаны попытки ({MAX_ATTEMPTS}) — пропуск")
-                return {"file_id": file_id, "status": "skipped", "reason": "max_attempts"}
+                if self.retry_unavailable and is_unavailable_error(row.get("rm_error")):
+                    # последняя попытка: не скачается снова — файл опять «исчерпал попытки», без бесконечных повторов
+                    attempt = MAX_ATTEMPTS
+                    progress.note("повтор недоступного файла (retry_unavailable)")
+                else:
+                    progress.note(f"исчерпаны попытки ({MAX_ATTEMPTS}) — пропуск")
+                    return {"file_id": file_id, "status": "skipped", "reason": "max_attempts"}
         entered = time.monotonic()
         async with self.semaphore:
             # замер файла (17.11.2026): этапы, запросы к модели, ожидание очереди — в pipeline.timings результата и
