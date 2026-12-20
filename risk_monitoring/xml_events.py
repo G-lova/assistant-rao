@@ -1043,6 +1043,9 @@ MODIFICATION_REASON_RISKS = {
     "051": "CTR-007",  # замена ТРУ на ТРУ с улучшенными характеристиками
 }
 CLAIM_TAGS = {"claimsCorrespondenceNotice", "parClaimsCorrespondenceNotice"}
+# Неустойка в ЦРК (схемы 17.0): начисление, удержание, списание — меры ответственности по контракту → CTR-019
+PENALTY_TAGS = {pre + "ContractExecutionPenalty" + kind for pre in ("ce", "ceClosed")
+                for kind in ("Accrual", "Holding", "WriteOff")}
 APPLICATION_CANCEL_TAGS = {"epNoticeApplicationCancel"}
 
 
@@ -1051,7 +1054,7 @@ def rule_risks(event: Dict[str, Any], changes: Sequence[Dict[str, Any]], facts: 
 
     Коды — по каталогу ``rm-catalog-2``: изменение НМЦК → FIN-013; цена контракта → CTR-004;
     сроки → CTR-005; доп. соглашение — по коду основания (011 → CTR-004, 012 → CTR-008,
-    021 → CTR-005, 051 → CTR-007, иное → CTR-014); претензии → CTR-019; расторжение и
+    021 → CTR-005, 051 → CTR-007, иное → CTR-014); претензии и неустойка в ЦРК (CON-013) → CTR-019; расторжение и
     односторонний отказ → CTR-020; уклонение → PROC-009; нет заявок → PROC-001; отзыв заявки →
     PROC-005; отмена → PROC-002; жалобы → PROC-008.
 
@@ -1095,6 +1098,11 @@ def rule_risks(event: Dict[str, Any], changes: Sequence[Dict[str, Any]], facts: 
                            [{"modification_reason_code": reason_code or None,
                              "modification_reason": facts.get("modification_reason")}],
                            ["Проверить законность основания изменения и его отражение в доп. соглашении"]))
+    if event["code"] == "CON-013" and tag in PENALTY_TAGS:
+        kind = "списание" if tag.endswith("WriteOff") else "удержание" if tag.endswith("Holding") else "начисление"
+        risks.append(_risk("CTR-019", f"{event['title']}: {kind} неустойки", 0.5, tag_ev,
+                           ["Проверить основание и размер неустойки (ключевая ставка на дату, формула), "
+                            "удержание из обеспечения и правомерность списания"]))
     if event["code"] == "CON-009" and tag in CLAIM_TAGS:
         risks.append(_risk("CTR-019", event["title"], 0.6, tag_ev,
                            ["Изучить предмет претензии и применение мер ответственности"]))
