@@ -167,15 +167,36 @@ def parse_rules_xml(raw: bytes) -> Dict[str, Any]:
     }
 
 
-def files_to_read(files: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+PROJECT_NAME_RE = re.compile(r"проект|пояснит|протокол|заключени", re.I)
+
+
+def is_approved(rule: Dict[str, Any]) -> bool:
+    """Акт утверждён: есть номер документа-основания или файл утверждённых правил (вид 6 / 7).
+
+    20.12.2026, реальные XML стейджа: акт, вынесенный на обсуждение, приходит без номера документа-основания и только
+    с проектом (вид 1) и пояснительной запиской (вид 2) — он ещё не действует.
+    """
+    base = rule.get("base_doc") or {}
+    return bool(str(base.get("number") or "").strip()) or any(
+        f.get("doc_type") in READ_DOC_TYPES for f in rule.get("files") or [])
+
+
+def files_to_read(files: Sequence[Dict[str, Any]], approved: bool = False) -> List[Dict[str, Any]]:
     """Файлы, которые нужно прочитать: утверждённый акт (вид 7), без него — принятый после обсуждения (6).
 
-    Печатная форма ЕИС (``print_form``) — карточка реестра, не сам акт: не читается. Если у файлов нет вида
-    (старые версии схемы), читаются все, кроме печатных форм.
+    Если у утверждённого акта (``approved``: есть номер документа-основания) файлов видов 6 / 7 нет, берутся файлы
+    вида 1, в имени которых нет «проект», «пояснительная», «протокол»: заказчики выкладывают подписанный приказ под
+    видом «проект» (стейдж 20.12.2026: «Приказ от 26.11.2026 № 134-жкх.pdf» — вид 1). Печатная форма ЕИС
+    (``print_form``) — карточка реестра, не сам акт: не читается. Если у файлов нет вида (старые версии схемы),
+    читаются все, кроме печатных форм.
     """
     docs = [f for f in files if not f.get("print_form")]
     for t in READ_DOC_TYPES:
         hit = [f for f in docs if f.get("doc_type") == t]
+        if hit:
+            return hit
+    if approved:
+        hit = [f for f in docs if f.get("doc_type") == 1 and not PROJECT_NAME_RE.search(f.get("file_name") or "")]
         if hit:
             return hit
     return [f for f in docs if f.get("doc_type") is None]
@@ -268,6 +289,9 @@ FROM (
     FROM rm_regulation_rules
     WHERE approver_inn = ANY($1::text[]) AND rules_type = ANY($3::int[])
       AND (published_at IS NULL OR published_at::date <= $2)
+      -- только утверждённые редакции: проект на обсуждении (без номера и без файла вида 6 / 7) ещё не действует
+      AND (COALESCE(base_doc->>'number', '') <> '' OR EXISTS (
+          SELECT 1 FROM rm_regulation_rule_files f0 WHERE f0.rule_id = rm_regulation_rules.id AND f0.doc_type IN (6, 7)))
     ORDER BY registry_num, version DESC
 ) r
 WHERE NOT EXISTS (SELECT 1 FROM rm_regulation_rules x WHERE x.registry_num = r.registry_num
@@ -307,7 +331,7 @@ class RegulationRepo:
                     json.dumps(rule.get("regions") or [], ensure_ascii=False),
                     json.dumps(rule.get("oktmo") or [], ensure_ascii=False),
                     json.dumps(rule.get("data") or {}, ensure_ascii=False, default=str), rule.get("xml_sha256"))
-                for f in files_to_read(rule.get("files") or []):
+                for f in files_to_read(rule.get("files") or [], is_approved(rule)):
                     await conn.execute(
                         "INSERT INTO rm_regulation_rule_files (rule_id, doc_type, file_name, description, url, content_uid) "
                         "VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (rule_id, url) DO UPDATE SET "
@@ -416,6 +440,7 @@ def founder_inns(profile: Optional[Dict[str, Any]]) -> List[str]:
 
 
 def relevant(rule: Dict[str, Any], inns: Iterable[str]) -> bool:
-    """Читать ли файлы акта: перечень или нормативные затраты, утверждённые органом из ``inns``."""
+    """Читать ли файлы акта: утверждённый перечень или нормативные затраты органа из ``inns`` (проект на обсуждении
+    не читается — у новой редакции после утверждения файлы прочитаются)."""
     a = (rule.get("approver") or {}).get("inn")
-    return rule.get("rules_type") in READ_RULE_TYPES and bool(a) and a in set(inns)
+    return rule.get("rules_type") in READ_RULE_TYPES and bool(a) and a in set(inns) and is_approved(rule)

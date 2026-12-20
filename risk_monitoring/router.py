@@ -400,7 +400,8 @@ async def upload_regulation_rules(request: Request, read_files: bool = True):
         queue="risk_monitoring")
     return {"task_id": task.id, "status": "queued", "registry_num": rule["registry_num"],
             "version": rule["version"], "kind": rule["kind"], "rules_type": rule.get("rules_type"),
-            "files": len(regulation_rules.files_to_read(rule["files"]))}
+            "approved": regulation_rules.is_approved(rule),
+            "files": len(regulation_rules.files_to_read(rule["files"], regulation_rules.is_approved(rule)))}
 
 
 @router.post("/typal-clauses/xml", status_code=status.HTTP_202_ACCEPTED)

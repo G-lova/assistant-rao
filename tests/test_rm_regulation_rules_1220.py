@@ -68,6 +68,25 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(rr.files_to_read([{"doc_type": None, "url": "x"}, {"doc_type": 7, "url": "p", "print_form": True}]),
                          [{"doc_type": None, "url": "x"}])
 
+    def test_project_and_mislabelled(self):
+        """Проект на обсуждении (без номера, только вид 1 и 2) не утверждён и не читается; утверждённый акт без
+        файла вида 7 — читается подписанный приказ под видом 1, но не проект и не пояснительная (стейдж 20.12.2026)."""
+        proj = {"base_doc": {"number": None}, "rules_type": 9, "approver": {"inn": "1"},
+                "files": [{"doc_type": 1, "file_name": "Проект Приказа.docx", "url": "a"},
+                          {"doc_type": 2, "file_name": "Пояснительная.pdf", "url": "b"},
+                          {"doc_type": None, "url": "pf", "print_form": True}]}
+        self.assertFalse(rr.is_approved(proj))
+        self.assertEqual(rr.files_to_read(proj["files"], rr.is_approved(proj)), [])
+        self.assertFalse(rr.relevant(proj, {"1"}))
+        signed = {"base_doc": {"number": "134-жкх"}, "rules_type": 9, "approver": {"inn": "1"},
+                  "files": [{"doc_type": 1, "file_name": "Изм в приказ 54-жкх (окт 2026).doc", "url": "a"},
+                            {"doc_type": 2, "file_name": "ПЗ к изм.docx", "url": "b"},
+                            {"doc_type": 1, "file_name": "Приказ от 26.11.2026 № 134-жкх.pdf", "url": "c"},
+                            {"doc_type": 1, "file_name": "Проект приказа.pdf", "url": "d"},
+                            {"doc_type": 8, "file_name": "Пояснительная записка о неразмещении протокола.docx", "url": "e"}]}
+        self.assertTrue(rr.relevant(signed, {"1"}))
+        self.assertEqual([f["url"] for f in rr.files_to_read(signed["files"], True)], ["a", "c"])
+
     def test_invalid(self):
         r = rr.parse_rules_xml(INVALID_XML)
         self.assertEqual((r["kind"], r["version"]), ("invalid", 3))
