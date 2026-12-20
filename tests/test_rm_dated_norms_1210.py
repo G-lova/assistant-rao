@@ -79,3 +79,59 @@ class DatedHashTest(unittest.TestCase):
             self.assertEqual(_dated_exclusions({"pz_p2": 1}, {"method_code": "EP44", "method": "единственный"}), ())
         with mock.patch.object(rx, "active", lambda exc, on=None: real(exc, "2028-01-01")):
             self.assertEqual(_dated_exclusions({"pz_p5": 1}, quote), ())
+
+
+class EisNews2026Test(unittest.TestCase):
+    """20.12.2026: строки по новостям ЕИС за 2026 г. (279-ФЗ, НДС, ПП 1875/2604/1352, топливо)."""
+
+    def test_279_thresholds(self):
+        """Запрос котировок до 20 млн — 01.10.2026–31.12.2027; порог СМП 20 → 30 млн с 01.01.2027 (ч. 3 ст. 2 Закона)."""
+        sep = norms.digest("docIzvejenieFiles", 44, "2026-09-30")
+        self.assertNotIn("ч. 87 ст. 112", sep)
+        self.assertIn("до 20 млн руб.;", sep)
+        dec = norms.digest("docIzvejenieFiles", 44, "2026-12-20")
+        self.assertIn("ч. 87 ст. 112", dec)
+        self.assertNotIn("до 30 млн", dec)
+        jan = norms.digest("docIzvejenieFiles", 44, "2027-01-01")
+        self.assertIn("до 30 млн", jan)
+        self.assertNotIn("ч. 87 ст. 112", norms.digest("docIzvejenieFiles", 44, "2028-01-01"))
+
+    def test_contract_changes(self):
+        """Лекарства ±30 %: ч. 65.2 ст. 112 до 2026, ст. 95 с 2027; основания ст. 95 — с 01.10.2026; НДС — до 01.10.2027."""
+        d = norms.digest("docDopConsentContractFiles", 44, "2026-12-20")
+        self.assertIn("ч. 65.2 ст. 112", d)
+        self.assertIn("реквизитов счёта", d)
+        self.assertIn("ставки НДС", d)
+        d27 = norms.digest("docDopConsentContractFiles", 44, "2027-01-01")
+        self.assertNotIn("ч. 65.2 ст. 112", d27)
+        self.assertIn("п. 1.1 ч. 1 ст. 95", d27)
+        self.assertNotIn("ставки НДС", norms.digest("docDopConsentContractFiles", 44, "2027-10-02"))
+        self.assertNotIn("реквизитов счёта", norms.digest("docProjContractFiles", 44, "2026-09-30"))
+
+    def test_request_nmck_223(self):
+        """Деловая репутация (ПП 2604), запрет мебели с 2027 (ПП 1428), топливо до 31.12.2026, МСП по ПП 1352."""
+        self.assertIn("деловая репутация", norms.digest("docPorViewOcenkFiles", 44, "2026-10-01"))
+        self.assertNotIn("Мебел".lower(), norms.digest("docTrebContentRequestFiles", 44, "2026-12-31").lower())
+        self.assertIn("мебели", norms.digest("docTrebContentRequestFiles", 44, "2027-01-01"))
+        self.assertIn("моторного топлива", norms.digest("docObosnNMCKFiles", 44, "2026-12-31"))
+        self.assertNotIn("моторного топлива", norms.digest("docObosnNMCKFiles", 44, "2027-01-01"))
+        self.assertIn("ПП РФ № 1493", norms.digest(None, 223, "2027-01-01"))
+        self.assertNotIn("ПП РФ № 1493", norms.digest(None, 223, "2026-12-31"))
+
+
+class Exclusions279Test(unittest.TestCase):
+    """Исключения ст. 95 в ред. 279-ФЗ и по НДС; ссылки на 398-ФЗ вместо законопроекта."""
+
+    def test_dates(self):
+        cfg = rx.load_config()
+        ids_sep = [e["id"] for e in rx.exclusions(cfg, "ic_p1", "2026-09-30")]
+        ids_dec = [e["id"] for e in rx.exclusions(cfg, "ic_n1", "2026-12-20")]
+        ids_28 = [e["id"] for e in rx.exclusions(cfg, "ic_p1", "2028-01-01")]
+        self.assertNotIn("basis_95_279", ids_sep)
+        self.assertIn("vat_increase_112", ids_sep)
+        self.assertIn("basis_95_279", ids_dec)
+        self.assertIn("basis_95_279", ids_28)
+        self.assertNotIn("vat_increase_112", ids_28)
+        norms_ = [e["norm"] for i in cfg["indicators"].values() for e in i["exclusions"]]
+        norms_ += [e["norm"] for lst in cfg["data_exclusions"].values() for e in lst]
+        self.assertFalse([n for n in norms_ if "32167-9" in n])
