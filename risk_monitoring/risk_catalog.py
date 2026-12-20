@@ -279,6 +279,8 @@ EVENTS: Dict[str, Dict[str, str]] = {
     "CON-010": _e("Электронное актирование по контракту", "contract", "low"),
     "CON-011": _e("Подписание контракта на площадке", "contract", "medium"),
     "CON-012": _e("Уклонение или отказ от заключения контракта", "contract", "high"),
+    # ЦРК, схемы 17.0 (20.12.2026): сведения о начислении, удержании, списании неустойки и о гарантийном случае
+    "CON-013": _e("Неустойка или гарантийный случай по контракту", "contract", "high"),
     # Контроль, реестры, отчёты
     "CMP-001": _e("Жалоба или решение по жалобе", "control", "high"),
     "CTL-001": _e("Контрольное мероприятие или проверка", "control", "high"),
@@ -344,6 +346,27 @@ TAG_EVENTS: Dict[str, str] = {
                                          "cemClosedContractTeminationUnilateralRefusal",
                                          "cemContractTerminationUnilateralRefusal",
                                          "cemClosedContractTerminationUnilateralRefusal")},
+    # исполнение и расторжение «большой закупки» в ЦРК — схемы 44-ФЗ 17.0 (20.12.2026, «what is new» FCSNF-30614:
+    # миграция РДИК → ЦРК). Без них такие документы шли бы «Прочим событием» (OTH-000), и статус закупки не видел бы
+    # расторжения. Публичная и непубличная (Closed) версии документа — одно событие.
+    **{pre + t: code for pre in ("ce", "ceClosed") for t, code in (
+        ("ContractExecutionPayment", "CON-005"),            # оплата (возврат оплаты)
+        ("ContractExecutionDocAcceptance", "CON-005"),      # исполнение по документу о приёмке
+        ("ContractExecutionPenaltyAccrual", "CON-013"),     # начисление неустойки
+        ("ContractExecutionPenaltyHolding", "CON-013"),     # удержание неустойки
+        ("ContractExecutionPenaltyWriteOff", "CON-013"),    # списание неустойки
+        ("ContractExecutionObligationGuarantee", "CON-013"),  # гарантийный случай, гарантийные обязательства
+        ("ContractExecutionOther", "CON-008"),              # иные сведения об исполнении
+        ("ContractExecutionCancel", "CON-008"),             # отмена сведений об исполнении
+        ("ContractExecutionCancelFailure", "CON-008"),      # отмена отмены
+        ("ContractBankGuaranteeTermination", "CON-008"),    # прекращение обязательств по гарантии (только Closed)
+        ("ContractBankGuaranteeTerminationInvalid", "CON-008"),
+        ("ContractBankGuaranteeReturn", "CON-008"),         # возврат гарантии (только Closed)
+        ("ContractBankGuaranteeReturnInvalid", "CON-008"))},
+    **{pre + t: code for pre in ("cp", "cpClosed") for t, code in (
+        ("ContractTerminationSign", "CON-007"),             # подписанные сведения о расторжении
+        ("ContractTerminationProject", "CON-008"),          # проект сведений о расторжении — ещё не расторжение
+        ("ContractTerminationCancel", "CON-008"))},         # отмена сведений о расторжении
     "contractAvailableForElAct": "CON-010", "elActUnstructuredSupplierTitle": "CON-010",
     "elActUnstructuredCustomerTitle": "CON-010", "ON_NSCHFDOPPR": "CON-010", "ON_NSCHFDOPPOK": "CON-010",
     "ON_AKTREZRABZ": "CON-010", "ON_AKTREZRABP": "CON-010",
