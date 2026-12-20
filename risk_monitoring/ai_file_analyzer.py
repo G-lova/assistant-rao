@@ -1227,12 +1227,13 @@ class AIFileAnalyzer:
 
     async def _law_blocks(self, document_id: int, fz: Any, on: Any, detected_type: Optional[str],
                           row: Dict[str, Any], embeddings_ok: bool) -> Dict[str, Any]:
-        """Тексты норм на дату закупки и (223-ФЗ) положение заказчика для запроса риск-анализа (``law_context``).
+        """Тексты норм на дату закупки, (223-ФЗ) положение заказчика и (44-ФЗ) нормирование заказчика для запроса
+        риск-анализа (``law_context``).
 
         Без эмбеддингов документа, загруженных актов или при сбое — пустой блок: анализ идёт как раньше.
 
         Returns:
-            Dict[str, Any]: ``context`` (``law_texts``, ``clause``), ``version`` (добавка к версии кэша),
+            Dict[str, Any]: ``context`` (``law_texts``, ``clause``, ``regulation``), ``version`` (добавка к версии кэша),
             ``meta`` (для ``pipeline.law_context``).
         """
         out: Dict[str, Any] = {"context": {}, "version": "", "meta": None}
@@ -1257,11 +1258,26 @@ class AIFileAnalyzer:
                     out["context"]["clause"] = clause["text"]
                     out["version"] += f":clause-{clause['hash']}"
                     meta["clause"] = {k: clause[k] for k in ("registration_number", "version", "clause_type", "points")}
+            if settings.REGULATION_RAG_ENABLED and str(fz) == "44" and not getattr(self, "_reg_disabled", False):
+                try:
+                    reg = await self._law_ctx.for_regulation(document_id, row.get("customer_inn"), on,
+                                                             getattr(self, "env", None), detected_type)
+                except Exception as e:  # noqa: BLE001 — нет таблиц (миграция 020): без нормирования, нормы остаются
+                    logger.info(f"Нормирование заказчика не подобрано (до конца прогона отключено): "
+                                f"{type(e).__name__}: {e}")
+                    self._reg_disabled = True
+                    reg = None
+                if reg:
+                    out["context"]["regulation"] = reg["text"]
+                    out["version"] += f":reg-{reg['hash']}"
+                    meta["regulation"] = {"rules": reg["rules"], "fragments": reg["fragments"]}
             if out["context"]:
                 out["meta"] = meta
                 progress.note("в запрос добавлены " + ", ".join(
                     x for x in (f"нормы ({len(meta.get('norms') or [])})" if meta.get("norms") else "",
                                 f"положение заказчика № {meta['clause']['registration_number']}" if meta.get("clause")
+                                else "",
+                                f"нормирование заказчика ({len(meta['regulation']['rules'])})" if meta.get("regulation")
                                 else "") if x))
         except Exception as e:  # noqa: BLE001 — нет таблиц (миграции 014/015), нет связи: анализ без норм
             logger.info(f"Тексты норм для запроса не подобраны (до конца прогона отключено): {type(e).__name__}: {e}")

@@ -145,6 +145,7 @@ celery_app.conf.update(
         'rm_history_refresh_task': {'queue': 'risk_monitoring'},
         'rm_rules_recalc_task': {'queue': 'risk_monitoring'},  # пересборка после пересчёта правил портала
         'rm_typal_clauses_task': {'queue': 'risk_monitoring'},
+        'rm_regulation_rules_task': {'queue': 'risk_monitoring'},
         'rm_legal_act_task': {'queue': 'risk_monitoring'},
         # публикации экспертов: скачивание, OCR и модель — та же очередь, что у документов экспертиз
         'expert_publications_task': {'queue': 'evaluation'},
@@ -225,6 +226,12 @@ celery_app.conf.update(
         'typal-clauses-daily': {
             'task': 'rm_typal_clauses_task',
             'schedule': crontab(hour=5, minute=40),
+            'options': {'queue': 'risk_monitoring'},
+        },
+        # реестр правил нормирования ЕИС (ст. 19 44-ФЗ): перечни с предельными ценами, нормативные затраты
+        'regulation-rules-daily': {
+            'task': 'rm_regulation_rules_task',
+            'schedule': crontab(hour=settings.REGULATION_DAILY_HOUR, minute=settings.REGULATION_DAILY_MINUTE),
             'options': {'queue': 'risk_monitoring'},
         },
         # Псевдонимы организаций для конфликта интересов: написание эксперта, у которого появился ИНН

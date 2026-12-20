@@ -7,6 +7,8 @@
   (принимается и написание ``/organizations/analysis``);
 * ``POST /risk-monitoring/typal-clauses/load`` и ``/typal-clauses/xml`` — загрузка типовых положений (223-ФЗ);
 * ``GET /risk-monitoring/typal-clauses/customer/{inn}`` — положение заказчика (собственное или типовое);
+* ``POST /risk-monitoring/regulation-rules/load`` и ``/regulation-rules/xml`` — реестр правил нормирования ЕИС
+  (ст. 19 44-ФЗ: перечни с предельными ценами, нормативные затраты);
 * ``POST /risk-monitoring/legal-acts`` — загрузка редакции нормативного акта (PDF / HTML / TXT);
   ``GET /risk-monitoring/legal-acts`` — загруженные редакции; ``GET /risk-monitoring/legal-acts/check`` — проверка
   ссылки на норму;
@@ -340,6 +342,65 @@ async def load_typal_clauses(req: TypalLoadRequest, x_api_database: str = Header
         kwargs={"environment": x_api_database, "regions": req.regions or None, "dates": req.dates or None,
                 "read_files": req.read_files, "kinds": req.kinds or None}, queue="risk_monitoring")
     return {"task_id": task.id, "status": "queued"}
+
+
+class RegulationLoadRequest(TypalLoadRequest):
+    """Параметры загрузки реестра правил нормирования ЕИС (ст. 19 44-ФЗ): регионы, даты, чтение файлов — как у
+    типовых положений (``kinds`` не используется).
+
+    Attributes:
+        read_pending: Дочитать файлы перечней и нормативных затрат заказчиков на мониторинге, сохранённых раньше
+            без файлов.
+    """
+
+    read_pending: bool = True
+
+
+@router.post("/regulation-rules/load", status_code=status.HTTP_202_ACCEPTED)
+async def load_regulation_rules(req: RegulationLoadRequest,
+                                x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Ставит в очередь загрузку реестра правил нормирования ЕИС (``fcsRegulationRules``, подсистема RPNZ).
+
+    Args:
+        req: Регионы, даты, чтение файлов.
+        x_api_database: Окружение (регионы, заказчики на мониторинге, выписки ЕГРЮЛ).
+
+    Returns:
+        dict: ``task_id``.
+    """
+    from risk_monitoring.tasks import rm_regulation_rules_task
+
+    task = rm_regulation_rules_task.apply_async(
+        kwargs={"environment": x_api_database, "regions": req.regions or None, "dates": req.dates or None,
+                "read_files": req.read_files, "read_pending": req.read_pending}, queue="risk_monitoring")
+    return {"task_id": task.id, "status": "queued"}
+
+
+@router.post("/regulation-rules/xml", status_code=status.HTTP_202_ACCEPTED)
+async def upload_regulation_rules(request: Request, read_files: bool = True):
+    """Ставит в очередь загрузку акта из XML ``fcsRegulationRules`` / ``fcsRegulationRulesInvalid`` (тело — XML).
+
+    Raises:
+        HTTPException: 400 — не документ реестра нормирования; 413 — больше 30 МБ.
+    """
+    import base64
+
+    from risk_monitoring import regulation_rules
+    from risk_monitoring.tasks import rm_regulation_rules_task
+
+    raw = await request.body()
+    if len(raw) > 30 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="XML больше 30 МБ")
+    try:
+        rule = regulation_rules.parse_rules_xml(raw)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    task = rm_regulation_rules_task.apply_async(
+        kwargs={"xml_base64": base64.b64encode(raw).decode("ascii"), "read_files": read_files},
+        queue="risk_monitoring")
+    return {"task_id": task.id, "status": "queued", "registry_num": rule["registry_num"],
+            "version": rule["version"], "kind": rule["kind"], "rules_type": rule.get("rules_type"),
+            "files": len(regulation_rules.files_to_read(rule["files"]))}
 
 
 @router.post("/typal-clauses/xml", status_code=status.HTTP_202_ACCEPTED)

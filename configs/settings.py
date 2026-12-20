@@ -235,6 +235,9 @@ LEGAL_REFS_CHECK_ENABLED = True
 # которые анализируются (новые версии), уже готовые анализы не пересчитываются
 LEGAL_RAG_ENABLED = True
 CLAUSE_RAG_ENABLED = True
+# Нормирование заказчика (ст. 19 44-ФЗ) в запросе риск-анализа документов 44-ФЗ: акты, утверждённые заказчиком или
+# его учредителем, и ближайшие к документу фрагменты (regulation_rules, 20.12.2026)
+REGULATION_RAG_ENABLED = True
 
 # Анализировать ли файл прошлой редакции, если уже известна новая (superseded_by); в режиме отладки (force) —
 # анализируется всегда
@@ -630,6 +633,16 @@ ORDER_CLAUSE_SUBSYSTEM = "POZ223"
 ORDER_CLAUSE_DOCUMENT_TYPE = "orderClause"
 # сохранять только положения заказчиков на мониторинге (иначе — все положения региона за день с чтением файлов)
 ORDER_CLAUSE_ONLY_MONITORED = True
+
+# Реестр правил нормирования ЕИС (ст. 19 44-ФЗ, подсистема RPNZ; 20.12.2026): ведомственные перечни с предельными
+# ценами (вид акта 7) и нормативные затраты (9). Тот же запрос по региону и дате, что и типовые положения (регионы,
+# пауза, лимит ЕИС — TYPAL_*). Файлы читаются только у актов заказчиков на мониторинге и их учредителей (rm_egrul).
+REGULATION_LOAD_ENABLED = True
+REGULATION_SUBSYSTEM = "RPNZ"
+REGULATION_DOCUMENT_TYPES = ("fcsRegulationRules", "fcsRegulationRulesInvalid")
+REGULATION_LOOKBACK_DAYS = 3           # ежедневная загрузка берёт столько прошедших дней
+REGULATION_DAILY_HOUR = 6              # ночная задача — после типовых положений (05:40)
+REGULATION_DAILY_MINUTE = 7
 
 # Журнал воркеров Celery в файл (logs/celery_rm.log, logs/celery.log, logs/celery_beat.log) с ротацией: переживает
 # пересоздание контейнера (вывод `docker logs` — нет)
