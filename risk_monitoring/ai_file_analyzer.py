@@ -1978,7 +1978,13 @@ class AIFileAnalyzer:
         except EmbeddingError as e:
             logger.warning(f"Эмбеддинги не получены для document_id={document_id}: {e}")
             return False
-        await self.repo.save_chunks(document_id, chunks, embs.tolist(), self.embedding_model)
+        try:
+            await self.repo.save_chunks(document_id, chunks, embs.tolist(), self.embedding_model)
+        except Exception as e:  # noqa: BLE001 — гонка с другим воркером (старый код без блокировки, другой сервис)
+            if "ai_document_chunks_doc_chunker_model_no_key" in str(e) or "UniqueViolation" in type(e).__name__:
+                logger.info(f"Чанки document_id={document_id} уже записал другой воркер: используются они")
+                return await self.repo.has_chunks(document_id, self.embedding_model)
+            raise
         return True
 
     async def _find_similar(self, document_id: int) -> List[Dict[str, Any]]:
