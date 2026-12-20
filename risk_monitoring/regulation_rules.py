@@ -143,6 +143,7 @@ def parse_rules_xml(raw: bytes) -> Dict[str, Any]:
             if isinstance(m, dict) and (m.get("code") or m.get("OKTMOCode")):
                 oktmo.append({"code": str(m.get("code") or m.get("OKTMOCode")), "name": m.get("name") or m.get("fullName")})
     base = b.get("baseDocument") if isinstance(b.get("baseDocument"), dict) else {}
+    files = _files(b)
     inv = b.get("invalidityInfo") if isinstance(b.get("invalidityInfo"), dict) else {}
     return {
         "kind": "invalid" if tag == "fcsRegulationRulesInvalid" else "rules",
@@ -153,10 +154,15 @@ def parse_rules_xml(raw: bytes) -> Dict[str, Any]:
         "approver": approver, "publisher": publisher,
         "approved_by_government": _true(approved.get("government")),
         "approve_for": [k for k in APPROVE_FOR if _true(afor.get(k))],
-        "regions": regions, "oktmo": oktmo, "files": _files(b),
+        "regions": regions, "oktmo": oktmo, "files": files,
         "invalid": {"date": inv.get("date"), "reason": inv.get("reason")} if tag == "fcsRegulationRulesInvalid" else None,
         "data": {"add_info": b.get("addInfo"), "state": b.get("state"),
-                 "modification": mod.get("info") if mod else None},
+                 "modification": mod.get("info") if mod else None,
+                 # для сверки разбора с реальными XML (20.12.2026: у части актов не нашлось файла вида 6/7 и
+                 # номера документа-основания): все вложения с видами и блоки верхнего уровня документа
+                 "all_files": [{"doc_type": f.get("doc_type"), "file_name": f.get("file_name"),
+                                "print_form": f.get("print_form")} for f in files],
+                 "keys": sorted(k for k in b.keys() if not k.startswith("@"))},
         "xml_sha256": hashlib.sha256(raw).hexdigest(),
     }
 

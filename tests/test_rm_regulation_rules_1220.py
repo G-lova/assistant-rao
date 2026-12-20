@@ -56,6 +56,8 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(r["oktmo"][0]["code"], "29647000")
         self.assertEqual(r["base_doc"]["number"], "722")
         self.assertEqual(len(r["files"]), 3)
+        self.assertEqual([f["doc_type"] for f in r["data"]["all_files"]], [1, 7, 7])
+        self.assertIn("baseDocument", r["data"]["keys"])
 
     def test_files_to_read(self):
         """Читается утверждённый акт (вид 7), не проект и не печатная форма; без вида 7 — вид 6."""
