@@ -63,6 +63,8 @@ class AnalysisRequest(BaseModel):
         include_analysis: Вернуть ``ai_analysis`` в результате задачи.
         analyze_files: Только для XML — сначала проанализировать ещё не проанализированные файлы,
             указанные в XML (вложения, печатная форма) или привязанные к нему.
+        retry_unavailable: Только для файлов — ещё одна попытка файлам, исчерпавшим попытки из-за недоступности
+            (``download_failed``); не режим отладки: готовые анализы не переделываются.
     """
 
     ids: List[int] = Field(..., min_length=1)
@@ -71,6 +73,7 @@ class AnalysisRequest(BaseModel):
     push: bool = True
     include_analysis: bool = False
     analyze_files: bool = False
+    retry_unavailable: bool = False
 
     @field_validator("ids")
     @classmethod
@@ -110,9 +113,52 @@ async def analyze_files(req: AnalysisRequest, x_api_database: str = Header(defau
     task = rm_analyze_files_task.apply_async(
         args=[req.ids, x_api_database],
         kwargs={"force": req.force, "recompute": req.recompute, "push": req.push,
-                "include_analysis": req.include_analysis},
+                "include_analysis": req.include_analysis, "retry_unavailable": req.retry_unavailable},
         queue="risk_monitoring")
     return {"task_id": task.id, "count": len(req.ids), "status": "queued"}
+
+
+class RetryUnavailableRequest(BaseModel):
+    """Повтор файлов, не скачавшихся с даты (``POST /files/retry-unavailable``).
+
+    Attributes:
+        since: Последняя неудачная попытка не раньше этой даты (YYYY-MM-DD).
+        limit: Не больше файлов за запуск (1–5000).
+        analyze_contracts: Пересчитать закупки проанализированных файлов (без ``force``).
+    """
+
+    since: str
+    limit: int = Field(2000, ge=1, le=5000)
+    analyze_contracts: bool = True
+
+    @field_validator("since")
+    @classmethod
+    def _check_since(cls, v: str) -> str:
+        """Дата YYYY-MM-DD."""
+        from datetime import date
+
+        try:
+            return date.fromisoformat(v).isoformat()
+        except ValueError:
+            raise ValueError("since — дата ГГГГ-ММ-ДД") from None
+
+
+@router.post("/files/retry-unavailable", status_code=status.HTTP_202_ACCEPTED)
+async def retry_unavailable_files(req: RetryUnavailableRequest,
+                                  x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Ставит в очередь повтор файлов, анализ которых не удался из-за недоступности, и пересчёт их закупок.
+
+    19.12.2026: хранилище портала отдавало 403 на часть файлов ЕИС (с 09.12 и раньше); после исправления прав файлы
+    отдаются, но исчерпавшие попытки сами больше не берутся. Готовые анализы не переделываются — режим отладки не нужен.
+
+    Returns:
+        dict: ``task_id`` (статус — ``GET /task/{task_id}``).
+    """
+    from risk_monitoring.tasks import rm_retry_unavailable_task
+
+    task = rm_retry_unavailable_task.apply_async(args=[x_api_database, req.since, req.limit, req.analyze_contracts],
+                                                 queue="risk_monitoring")
+    return {"task_id": task.id, "since": req.since, "limit": req.limit, "status": "queued"}
 
 
 @router.post("/xml/analysis", status_code=status.HTTP_202_ACCEPTED)

@@ -21,6 +21,7 @@ SELECT
          ELSE CONCAT(f.file_name, '.', f.file_type) END AS file_name,
     JSON_UNQUOTE(JSON_EXTRACT(f.ai_analysis, '$.pipeline.status')) AS rm_status,
     JSON_EXTRACT(f.ai_analysis, '$.pipeline.attempt') AS rm_attempt,
+    JSON_UNQUOTE(JSON_EXTRACT(f.ai_analysis, '$.pipeline.error')) AS rm_error,
     c.number AS purchase_number,
     c.fz_type,
     c.date_public AS purchase_date,

@@ -69,7 +69,8 @@ def _strip(results: List[Dict[str, Any]], include_analysis: bool) -> List[Dict[s
 
 @celery_app.task(bind=True, name="rm_analyze_files_task", soft_time_limit=10500, time_limit=10800)
 def rm_analyze_files_task(self, file_ids: List[int], environment: str, force: bool = False, recompute: bool = False,
-                          push: bool = True, include_analysis: bool = False) -> Dict[str, Any]:
+                          push: bool = True, include_analysis: bool = False,
+                          retry_unavailable: bool = False) -> Dict[str, Any]:
     """Анализ файлов ``risk_monitoring_files`` и запись AI-паспорта.
 
     Args:
@@ -79,6 +80,7 @@ def rm_analyze_files_task(self, file_ids: List[int], environment: str, force: bo
         recompute: Игнорировать кэш LLM (режим отладки).
         push: Записывать результат во внешнюю БД.
         include_analysis: Вернуть ``ai_analysis`` в результате задачи.
+        retry_unavailable: Файлы, исчерпавшие попытки из-за недоступности (``download_failed``), — ещё одна попытка.
 
     Returns:
         Dict[str, Any]: ``summary`` (счётчики) и ``results`` по файлам.
@@ -99,7 +101,8 @@ def rm_analyze_files_task(self, file_ids: List[int], environment: str, force: bo
     async def run() -> List[Dict[str, Any]]:
         """Создаёт HTTP-менеджер и пул Postgres внутри event loop задачи и запускает анализ."""
         async with HTTPClientManager(timeout=180.0) as mgr, AIRepo() as repo:
-            analyzer = AIFileAnalyzer(mgr, environment, repo, push_results=push, force=force, recompute=recompute)
+            analyzer = AIFileAnalyzer(mgr, environment, repo, push_results=push, force=force, recompute=recompute,
+                                      retry_unavailable=retry_unavailable)
             try:
                 return await analyzer.analyze_ids(file_ids)
             finally:
@@ -110,6 +113,58 @@ def rm_analyze_files_task(self, file_ids: List[int], environment: str, force: bo
     summary["llm"] = _llm_summary(before, stats)
     logger.info(f"Риск-мониторинг, файлы: {summary}")
     return {"summary": summary, "results": _strip(results, include_analysis)}
+
+
+@celery_app.task(bind=True, name="rm_retry_unavailable_task", soft_time_limit=10500, time_limit=10800)
+def rm_retry_unavailable_task(self, environment: str, since: str, limit: int = 2000,
+                              analyze_contracts: bool = True) -> Dict[str, Any]:
+    """Повтор файлов, не скачавшихся с даты ``since`` (``pipeline.error = download_failed …``), и пересчёт их закупок.
+
+    19.12.2026: хранилище портала отдавало 403 на часть файлов ЕИС (/storage/eis-answers/contract-files…) как минимум
+    с 09.12; файлы, исчерпавшие ``MAX_ATTEMPTS``, сами больше не брались. Здесь им даётся ещё одна попытка
+    (``retry_unavailable``); готовые анализы не трогаются. Закупки файлов, которые проанализировались, пересчитываются
+    без ``force``: анализ закупки повторится, только если её входные данные изменились.
+
+    Args:
+        environment: Окружение внешней системы.
+        since: Дата последней неудачной попытки не раньше (YYYY-MM-DD).
+        limit: Не больше файлов за запуск.
+        analyze_contracts: Пересчитать закупки успешно проанализированных файлов.
+
+    Returns:
+        Dict[str, Any]: ``found``, ``summary`` файлов, ``contracts`` (``summary`` закупок или ``None``).
+    """
+    from celery_app import already_succeeded
+
+    if already_succeeded(self):
+        return self.AsyncResult(self.request.id).result
+    from configs.ai_repo import AIRepo
+    from configs.http_client_manager import HTTPClientManager
+    from risk_monitoring.ai_file_analyzer import AIFileAnalyzer
+
+    found: Dict[str, Any] = {}
+
+    async def run() -> List[Dict[str, Any]]:
+        """Отбор файлов и их анализ в одном event loop."""
+        async with HTTPClientManager(timeout=180.0) as mgr, AIRepo() as repo:
+            analyzer = AIFileAnalyzer(mgr, environment, repo, push_results=True, retry_unavailable=True)
+            rows = await analyzer._query("files_unavailable.sql", head=[since, int(limit)])
+            found["files"] = len(rows)
+            found["cards"] = {int(r["id"]): r.get("risk_monitoring_contract_id") for r in rows}
+            return await analyzer.analyze_ids([int(r["id"]) for r in rows]) if rows else []
+
+    results = asyncio.run(_pulsed(run(), self.name, self.request.id))
+    summary = _summary(results)
+    cards = sorted({int(found["cards"][int(r["file_id"])]) for r in results
+                    if r.get("status") == "done" and found["cards"].get(int(r["file_id"]))})
+    contracts = None
+    if analyze_contracts and cards:
+        contracts = _analyze_contracts(cards, environment, False, True, True, False, False, self.name,
+                                       self.request.id).get("summary")
+    logger.info(f"Риск-мониторинг, повтор недоступных файлов с {since}: найдено {found.get('files', 0)}, "
+                f"{summary}; закупок к пересчёту {len(cards)}")
+    return {"found": found.get("files", 0), "summary": summary, "contracts_count": len(cards), "contracts": contracts,
+            "results": _strip(results, False)}
 
 
 @celery_app.task(bind=True, name="rm_analyze_xml_task", soft_time_limit=10500, time_limit=10800)

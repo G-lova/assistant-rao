@@ -203,7 +203,9 @@ class DailyRunTest(unittest.TestCase):
         self.assertEqual(calls, [False])
         self.assertEqual(xa.file_results, {5: {"doc_type": {"detected_type": None}, "resume": None,
                                                "total_doc_risk": None}})
+        # rgp_status.sql — свежесть реестра 19.28 (17.12.2026): без загрузок реестра новых записей не ищем
         self.assertEqual(queried, ["daily_xml.sql", "xml_previous.sql", "daily_files.sql", "own_scope.sql",
+                                   "rgp_status.sql",
                                    "daily_cards.sql"])
         self.assertIn(5, run.cache.file_rows)
         self.assertIn(1, run.cache.covered_cards)
