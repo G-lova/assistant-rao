@@ -12,6 +12,7 @@ from knowledge_store.documents import strip_nul
 # лежат в той же таблице с chunker = 'pages_v2'. Условие пишется литералом: только так планировщик выбирает
 # частичный HNSW-индекс idx_ai_chunks_emb_rm (миграция 005).
 RM_CHUNKER = "rm_tokens_800"
+CHUNKS_LOCK_NS = 7213018   # пространство pg_advisory_xact_lock(int, int) для записи чанков РМ документа
 RM_CHUNKER_SQL = f"chunker = '{RM_CHUNKER}'"
 
 logger = get_logger(__name__)
@@ -309,6 +310,11 @@ class AIRepo:
         ]
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                # один документ (одинаковый файл в разных закупках) могут считать два воркера сразу: без блокировки
+                # оба удаляли «ничего» и вставляли свои чанки — второй падал на уникальном ключе (20.12.2026, файл
+                # 355644, document_id 226950). Блокировка транзакции по документу: второй ждёт и заменяет чанки
+                # первого целиком
+                await conn.execute("SELECT pg_advisory_xact_lock($1, $2)", CHUNKS_LOCK_NS, int(document_id) % 2147483647)
                 await conn.execute(
                     f"DELETE FROM ai_document_chunks WHERE document_id=$1 AND embedding_model=$2 AND {RM_CHUNKER_SQL}",
                     document_id, embedding_model,
