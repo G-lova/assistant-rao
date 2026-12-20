@@ -47,18 +47,22 @@ class RegulationLoader(TypalLoader):
         """ИНН органов, чьи акты нужны: заказчики на мониторинге и их учредители по выпискам ЕГРЮЛ окружения."""
         inns = await self.monitored_inns()
         out = set(inns)
+        self.stats["approvers_customers"] = len(inns)
+        self.stats["approvers_with_egrul"] = 0
         if inns and self.environment:
             try:
                 rows = await self.repo.pool.fetch("SELECT profile FROM rm_egrul WHERE env = $1 AND inn = ANY($2::text[])",
                                                   self.environment.lower(), sorted(inns))
                 import json
 
+                self.stats["approvers_with_egrul"] = len(rows)
                 for r in rows:
                     prof = r["profile"]
                     out.update(regulation_rules.founder_inns(json.loads(prof) if isinstance(prof, str) else prof))
             except Exception as e:  # noqa: BLE001 — без выписок: только сами заказчики
                 logger.info(f"Учредители заказчиков (rm_egrul) не получены: {type(e).__name__}: {e}")
         self.approvers = out
+        self.stats["approvers_founders"] = len(out - set(inns))
         return out
 
     async def load_region(self, region: str, exact_date: str, kind: str = "rules") -> List[Dict[str, Any]]:

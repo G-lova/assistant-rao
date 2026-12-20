@@ -250,8 +250,8 @@ ON CONFLICT (registry_num, version) DO UPDATE SET eis_id = EXCLUDED.eis_id, publ
 RETURNING id
 """
 
-# акты заказчика на дату: последняя опубликованная к дате редакция каждого акта, не признанная недействительной
-# до этой даты; вид акта — перечни и нормативные затраты; файл с текстом — первый прочитанный
+# акты заказчика на дату: последняя опубликованная к дате редакция каждого акта; акт, признанный недействительным
+# до этой даты (любая его строка, в т. ч. отметка без самого акта), исключается; вид акта — перечни и нормативные затраты; файл с текстом — первый прочитанный
 SQL_RULES_FOR = """
 SELECT r.id, r.registry_num, r.version, r.rules_type, r.base_doc, r.approver_inn, r.approver_name, r.published_at,
        (SELECT f.document_id FROM rm_regulation_rule_files f
@@ -264,7 +264,8 @@ FROM (
       AND (published_at IS NULL OR published_at::date <= $2)
     ORDER BY registry_num, version DESC
 ) r
-WHERE r.status = 'active' OR r.invalid_at IS NULL OR r.invalid_at::date > $2
+WHERE NOT EXISTS (SELECT 1 FROM rm_regulation_rules x WHERE x.registry_num = r.registry_num
+                  AND x.status = 'invalid' AND (x.invalid_at IS NULL OR x.invalid_at::date <= $2))
 ORDER BY r.rules_type, r.published_at DESC NULLS LAST
 LIMIT 6
 """
@@ -309,20 +310,34 @@ class RegulationRepo:
         return int(rid)
 
     async def mark_invalid(self, rule: Dict[str, Any]) -> int:
-        """Отмечает акт недействительным (``fcsRegulationRulesInvalid``): все его редакции.
+        """Отмечает акт недействительным (``fcsRegulationRulesInvalid``): все его редакции; если акт ещё не загружен —
+        строка-отметка без файлов.
 
         Returns:
-            int: Число обновлённых строк.
+            int: Число обновлённых строк загруженного акта (0 — сохранена отметка).
         """
         inv = rule.get("invalid") or {}
+        at = pg_timestamp(inv.get("date") or rule.get("published_at"))
         res = await self.pool.execute(
             "UPDATE rm_regulation_rules SET status = 'invalid', invalid_at = $2, invalid_reason = $3 "
-            "WHERE registry_num = $1", rule["registry_num"],
-            pg_timestamp(inv.get("date") or rule.get("published_at")), inv.get("reason"))
+            "WHERE registry_num = $1", rule["registry_num"], at, inv.get("reason"))
         try:
-            return int(str(res).split()[-1])
+            n = int(str(res).split()[-1])
         except (ValueError, IndexError):
-            return 0
+            n = 0
+        if n == 0:
+            # сам акт ещё не загружен (утверждён до начала загрузки): строка-отметка, чтобы акт, загруженный позже
+            # дозагрузкой за прошлые даты, не считался действующим (статус при upsert не меняется). Версия — из
+            # сведений о недействительности (номер редакции, которую признали недействительной)
+            await self.pool.execute(
+                "INSERT INTO rm_regulation_rules (registry_num, version, eis_id, published_at, rules_type, status, "
+                "invalid_at, invalid_reason, data, xml_sha256) VALUES ($1, $2, $3, $4, $5, 'invalid', $6, $7, "
+                "'{\"stub\": true}'::jsonb, $8) ON CONFLICT (registry_num, version) DO UPDATE SET status = 'invalid', "
+                "invalid_at = EXCLUDED.invalid_at, invalid_reason = EXCLUDED.invalid_reason",
+                rule["registry_num"], int(rule.get("version") or 0), rule.get("eis_id"),
+                pg_timestamp(rule.get("published_at")), rule.get("rules_type"), at, inv.get("reason"),
+                rule.get("xml_sha256"))
+        return n
 
     async def files_to_read(self, rule_id: int) -> List[Dict[str, Any]]:
         """Файлы редакции без текста; файл с тем же ``content_uid`` из другой редакции получает готовый документ."""
