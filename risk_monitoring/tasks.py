@@ -543,6 +543,81 @@ def rm_typal_clauses_task(self, environment: str = None, regions: List[str] = No
     return out
 
 
+@celery_app.task(bind=True, name="rm_regulation_rules_task", soft_time_limit=7000, time_limit=7200)
+def rm_regulation_rules_task(self, environment: str = None, regions: List[str] = None, dates: List[str] = None,
+                             xml_base64: str = None, read_files: bool = True,
+                             read_pending: bool = True) -> Dict[str, Any]:
+    """Загрузка реестра правил нормирования ЕИС (ст. 19 44-ФЗ, подсистема RPNZ) во внутреннюю БД.
+
+    Без параметров (ежедневный запуск по расписанию): регионы — ``settings.TYPAL_REGIONS`` или регионы заказчиков
+    на мониторинге окружения ``settings.TYPAL_REGIONS_ENVIRONMENT``; даты — последние
+    ``settings.REGULATION_LOOKBACK_DAYS`` дней. Файлы читаются только у перечней и нормативных затрат, утверждённых
+    заказчиками на мониторинге или их учредителями; после загрузки дочитываются такие акты, сохранённые раньше без
+    файлов (``read_pending``: новый заказчик на мониторинге, новая выписка ЕГРЮЛ, сбой чтения).
+
+    Args:
+        environment: Окружение (регионы, заказчики на мониторинге, выписки ЕГРЮЛ).
+        regions: Коды регионов.
+        dates: Даты ``ГГГГ-ММ-ДД``.
+        xml_base64: XML ``fcsRegulationRules`` / ``fcsRegulationRulesInvalid`` в base64 (ручная загрузка): ЕИС не
+            запрашивается, файлы читаются у перечня и нормативных затрат любого органа.
+        read_files: Скачивать и читать файлы актов.
+        read_pending: Дочитать файлы нужных актов, сохранённых без них.
+
+    Returns:
+        Dict[str, Any]: ``loaded`` (документы), ``stats``, ``regions``, ``dates``, ``pending``, ``errors``.
+    """
+    from celery_app import already_succeeded
+
+    if already_succeeded(self):
+        return self.AsyncResult(self.request.id).result
+    from configs import settings
+
+    if not settings.REGULATION_LOAD_ENABLED and not xml_base64:
+        return {"skipped": "REGULATION_LOAD_ENABLED = False"}
+    import base64
+
+    from configs.ai_repo import AIRepo
+    from configs.http_client_manager import HTTPClientManager
+    from risk_monitoring.regulation_loader import RegulationLoader
+    from risk_monitoring.typal_loader import lookback_dates
+
+    out: Dict[str, Any] = {"loaded": [], "errors": []}
+
+    async def run() -> None:
+        """HTTP-менеджер и пул Postgres внутри event loop задачи."""
+        async with HTTPClientManager(timeout=180.0) as mgr, AIRepo() as repo:
+            loader = RegulationLoader(mgr, repo, environment or settings.TYPAL_REGIONS_ENVIRONMENT, read_files=read_files)
+            try:
+                if xml_base64:
+                    raw = base64.b64decode(xml_base64)
+                    from risk_monitoring import regulation_rules
+
+                    rule = regulation_rules.parse_rules_xml(raw)
+                    loader.approvers = {(rule.get("approver") or {}).get("inn")} - {None}
+                    out["loaded"].append(await loader.load_xml(raw, source="upload"))
+                    return
+                await loader.load_approvers()
+                regs = regions or await loader.regions()
+                days = dates or lookback_dates(settings.REGULATION_LOOKBACK_DAYS)
+                out.update(regions=regs, dates=days, approvers=len(loader.approvers))
+                for reg in regs:
+                    for d in days:
+                        try:
+                            out["loaded"] += await loader.load_region(reg, d)
+                        except Exception as e:  # noqa: BLE001 — регион/дата не останавливают остальные
+                            logger.warning(f"Правила нормирования {reg} за {d}: {type(e).__name__}: {e}")
+                            out["errors"].append({"region": reg, "date": d, "error": f"{type(e).__name__}: {e}"[:300]})
+                if read_files and read_pending and loader.approvers:
+                    out["pending"] = await loader.read_pending()
+            finally:
+                out["stats"] = loader.stats
+
+    asyncio.run(_pulsed(run(), self.name, self.request.id))
+    logger.info(f"Правила нормирования: {out.get('stats')}, документов {len(out['loaded'])}")
+    return out
+
+
 @celery_app.task(bind=True, name="rm_legal_act_task", soft_time_limit=3500, time_limit=3600)
 def rm_legal_act_task(self, text: str, source_name: str = None, edition_date: str = None) -> Dict[str, Any]:
     """Загрузка редакции нормативного акта: разбор по статьям / частям / пунктам, нормы, чанки с эмбеддингами.

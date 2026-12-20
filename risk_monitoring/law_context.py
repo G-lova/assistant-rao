@@ -17,7 +17,11 @@
 способы закупки по положению со сроками подачи заявок и ближайшие к документу пункты положения (``typal_points``).
 По 223-ФЗ обеспечение, аванс, сроки и способы задаёт положение, а не закон — модель сверяет документ с ним.
 
-Блок текста — в ``context["law_texts"]`` / ``context["clause"]`` (``DocumentRiskAnalyzer`` выносит их из JSON
+Для 44-ФЗ к запросу добавляется **нормирование заказчика** (ст. 19, :meth:`LawContext.for_regulation`): ведомственные
+перечни с предельными ценами и нормативные затраты, утверждённые заказчиком или его учредителем (реестр ЕИС,
+:mod:`regulation_rules`), и ближайшие к документу фрагменты этих актов.
+
+Блок текста — в ``context["law_texts"]`` / ``context["clause"]`` / ``context["regulation"]`` (``DocumentRiskAnalyzer`` выносит их из JSON
 контекста отдельными разделами), ``version`` — хэш выбранных норм и редакций: входит в версию кэша риск-анализа.
 """
 import hashlib
@@ -64,6 +68,9 @@ CLAUSE_POINT_CHARS = 700
 RM_CHUNKER = "rm_tokens_800"
 LAW_CHUNKER = "law_norms"
 CLAUSE_CHUNKER = "typal_points"
+REGULATION_FRAGMENTS = 4   # фрагментов актов нормирования в запросе
+# группы документов 44-ФЗ, к которым подбирается нормирование: описание объекта, требования, контракт, обоснование НМЦК
+REGULATION_TYPES = NOTICE_TYPES | CONTRACT_TYPES | {"docObosnNMCKFiles"}
 
 # действующие на дату редакции актов закона закупки
 SQL_EDITIONS = """
@@ -299,3 +306,48 @@ class LawContext:
         return {"text": text, "registration_number": clause.get("registration_number"),
                 "version": clause.get("version"), "clause_type": clause.get("clause_type"),
                 "points": [p["point"] for p in points], "hash": h}
+
+    async def for_regulation(self, document_id: int, inn: Optional[str], on: Optional[date],
+                             env: Optional[str] = None,
+                             detected_type: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Нормирование заказчика (ст. 19 44-ФЗ) на дату с ближайшими к документу фрагментами актов.
+
+        Args:
+            document_id: ``ai_documents.id`` документа закупки.
+            inn: ИНН заказчика.
+            on: Дата закупки.
+            env: Окружение (выписка ЕГРЮЛ заказчика: учредители).
+            detected_type: Тип документа; нормирование подбирается к описанию объекта, требованиям, контракту и
+                обоснованию НМЦК (:data:`REGULATION_TYPES`), неизвестный тип — тоже.
+
+        Returns:
+            Optional[Dict[str, Any]]: ``text``, ``rules`` (реестровые номера и редакции), ``hash``; ``None`` — актов
+            заказчика нет.
+        """
+        if not inn or (detected_type and detected_type not in REGULATION_TYPES):
+            return None
+        from risk_monitoring.regulation_rules import RegulationRepo, format_rules
+
+        repo = RegulationRepo(self.pool)
+        rules = await repo.rules_for(await repo.approver_inns(env, str(inn)), on)
+        if not rules:
+            return None
+        docs = [int(r["document_id"]) for r in rules if r.get("document_id")]
+        frags: List[Dict[str, Any]] = []
+        if docs:
+            from risk_monitoring.regulation_rules import CHUNKER as REG_CHUNKER
+
+            rows = await self.pool.fetch(SQL_NEAREST, document_id, self.model, RM_CHUNKER, DOC_CHUNKS, docs,
+                                         REG_CHUNKER, 2)
+            best: Dict[tuple, Dict[str, Any]] = {}
+            for r in rows:
+                key = (int(r["document_id"]), r["text"])
+                if float(r["similarity"]) >= MIN_SIMILARITY and \
+                        (key not in best or float(r["similarity"]) > best[key]["similarity"]):
+                    best[key] = {"document_id": int(r["document_id"]), "text": r["text"],
+                                 "similarity": float(r["similarity"])}
+            frags = sorted(best.values(), key=lambda x: -x["similarity"])[:REGULATION_FRAGMENTS]
+        ids = [[r["registry_num"], r["version"]] for r in rules]
+        h = hashlib.sha256(json.dumps([ids, [f["text"][:60] for f in frags]], ensure_ascii=False)
+                           .encode("utf-8")).hexdigest()[:10]
+        return {"text": format_rules(rules, frags), "rules": ids, "fragments": len(frags), "hash": h}
