@@ -337,6 +337,10 @@ RM_RULES_RECALC_ENABLED = False
 RM_RULES_RECALC_MANUAL_SEC = 3000
 RM_RULES_RECALC_EVERY_MIN = 30
 RM_RULES_RECALC_PORTION = 100
+
+# Разовый пересчёт после исправлений расчёта (POST /risk-monitoring/contracts/recalc, 21.12.2026): карточек в порции
+# цепочки rm_analyze_contracts_task. Порции идут одна за другой, чтобы не занимать все процессы worker и модель
+RM_RECALC_PORTION = 100
 RM_RULES_CHECK_LIMIT = 5000
 # История на даты: правила стадий заключения (zc_*) и исполнения (ic_*) учитываются только с даты первого XML
 # контракта; правила процедуры (pz_*) — всегда. Значения правил портал хранит только текущими
