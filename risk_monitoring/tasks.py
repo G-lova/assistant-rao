@@ -1859,7 +1859,7 @@ def rm_daily_resume_task(self) -> Dict[str, Any]:
 
 
 @celery_app.task(bind=True, name="rm_reparse_checks_task", soft_time_limit=10500, time_limit=10800)
-def rm_reparse_checks_task(self, environment: str, since: str, push: bool = True) -> Dict[str, Any]:
+def rm_reparse_checks_task(self, environment: str, since: str, push: bool = True, kind: str = "checks") -> Dict[str, Any]:
     """Пересборка фактов контрольных проверок за период без модели (18.11.2026).
 
     Факты проверок (``ai_analysis.facts``) строятся при анализе XML один раз, поэтому исправления разбора
@@ -1871,6 +1871,8 @@ def rm_reparse_checks_task(self, environment: str, since: str, push: bool = True
         environment: Окружение внешней системы (``X-API-Database``).
         since: Начало периода ``ГГГГ-ММ-ДД``.
         push: Записывать результат во внешнюю БД (``False`` — только подсчёт).
+        kind: ``checks`` — документы проверок; ``executions`` — сведения об исполнении контрактов (даты подписания
+            документов о приёмке, 21.12.2026).
 
     Returns:
         Dict[str, Any]: ``scanned``, ``updated``, ``unchanged``, ``errors``.
@@ -1888,13 +1890,13 @@ def rm_reparse_checks_task(self, environment: str, since: str, push: bool = True
         async with HTTPClientManager(timeout=180.0) as mgr:
             analyzer = XmlEventAnalyzer(mgr, environment, push_results=push, use_llm=False)
             try:
-                return await reparse_checks.reparse(analyzer, since, push=push)
+                return await reparse_checks.reparse(analyzer, since, push=push, kind=kind)
             finally:
                 if getattr(analyzer, "own_archives", True):
                     analyzer.archives.close()
 
     out = asyncio.run(_pulsed(run(), self.name, self.request.id))
-    logger.info(f"Риск-мониторинг, пересборка фактов проверок с {since}: {out}")
+    logger.info(f"Риск-мониторинг, пересборка фактов ({kind}) с {since}: {out}")
     return out
 
 

@@ -471,6 +471,40 @@ def parse_ikz(ikz: Optional[str]) -> Optional[Dict[str, str]]:
             "plan_position": s[22:26], "purchase_no": s[26:29], "okpd2": s[29:33], "kvr": s[33:36]}
 
 
+DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
+
+
+def acceptance_facts(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Фактические даты исполнения из сведений об исполнении (``contractProcedure``, документы ЦРК, 21.12.2026).
+
+    Фактическая дата исполнения обязательства — дата подписания заказчиком документа о приёмке
+    (``docAcceptance/deliveryAcceptDate``, в старых сведениях — ``docExecution``), а не дата размещения сведений в
+    ЕИС: поле карточки ``ispolnenie.d_contr_fact`` содержит дату размещения (реестр замечаний, RM-001), и просрочка
+    по нему завышается на срок размещения (5–10 рабочих дней). Без даты подписания берётся дата документа о
+    приёмке (``documentDate``) — с пометкой источника.
+
+    Returns:
+        Dict[str, Any]: ``accept_dates`` (по возрастанию, до 20), ``accept_date`` (последняя), ``accept_date_source``
+        (``deliveryAcceptDate`` / ``documentDate``); пусто — документов о приёмке нет.
+    """
+    signed, docs = set(), set()
+    for path, k, v in walk(body):
+        if not isinstance(v, (str, int)) or not re.search(r"docAcceptance|docExecution", path):
+            continue
+        m = DATE_RE.match(str(v))
+        if not m:
+            continue
+        if k in ("deliveryAcceptDate", "deliveryAcceptDateEDI"):
+            signed.add(m.group(1))
+        elif k == "documentDate":
+            docs.add(m.group(1))
+    dates, src = (signed, "deliveryAcceptDate") if signed else (docs, "documentDate")
+    if not dates:
+        return {}
+    ordered = sorted(dates)
+    return {"accept_dates": ordered[-20:], "accept_date": ordered[-1], "accept_date_source": src}
+
+
 def extract_facts(tag: str, body: Dict[str, Any]) -> Dict[str, Any]:
     """Ключевые сведения документа (номера, ИКЗ, стороны, суммы, даты, основания изменения/расторжения).
 
@@ -520,6 +554,7 @@ def extract_facts(tag: str, body: Dict[str, Any]) -> Dict[str, Any]:
         f["termination_reason"] = _first(term[0], ["name", "reason"])
         f["termination_date"] = _first(term[0], ["terminationDate", "date", "paid"])
     f["final_stage"] = str(_first(body, ["finalStageExecution", "isFinalStage", "finalStage"]) or "").lower() == "true" or None
+    f.update(acceptance_facts(body))
     # checkResult — и решение по жалобе (есть блок complaint), и результат внеплановой проверки (base/unplannedCheck)
     if tag == "checkResult" and not isinstance(body.get("complaint"), dict):
         f.update(check_facts(body))

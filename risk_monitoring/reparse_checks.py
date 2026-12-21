@@ -1,4 +1,5 @@
-"""Повторный разбор фактов контрольных проверок без модели (18.11.2026).
+"""Повторный разбор фактов XML без модели: контрольные проверки (18.11.2026) и сведения об исполнении контрактов
+(21.12.2026, даты подписания документов о приёмке для CTR-017 — ``kind = executions``).
 
 Зачем. Факты проверок (``ai_analysis.facts``: номер, список закупок, ИНН заказчиков, результат, предписание)
 строятся при анализе XML один раз. Исправления разбора (``xml_events.check_facts``) не меняют факты уже
@@ -58,7 +59,10 @@ def rebuilt_ai_analysis(current: Any, tag: str, body: Dict[str, Any]) -> Optiona
     return new
 
 
-async def reparse(analyzer: Any, since: str, *, push: bool = True) -> Dict[str, Any]:
+QUERIES = {"checks": "checks_for_reparse.sql", "executions": "executions_for_reparse.sql"}
+
+
+async def reparse(analyzer: Any, since: str, *, push: bool = True, kind: str = "checks") -> Dict[str, Any]:
     """Пересобирает факты проверок за период и записывает изменившиеся обратно.
 
     Переиспользует низкоуровневые средства :class:`xml_event_analyzer.XmlEventAnalyzer`: ``_query`` (чтение из
@@ -69,14 +73,17 @@ async def reparse(analyzer: Any, since: str, *, push: bool = True) -> Dict[str, 
         analyzer: Экземпляр ``XmlEventAnalyzer``.
         since: Начало периода ``ГГГГ-ММ-ДД``.
         push: Записывать результат (``False`` — только посчитать, для проверки).
+        kind: Какие XML: ``checks`` — документы проверок, ``executions`` — сведения об исполнении контрактов.
 
     Returns:
         Dict[str, Any]: ``scanned`` (просмотрено), ``updated`` (переписано), ``unchanged``, ``errors``.
     """
     # два позиционных биндинга без list-маркеров: префикс пути архива (CONCAT) и начало периода
-    rows = await analyzer._query("checks_for_reparse.sql", head=[analyzer.storage_path, since])
+    if kind not in QUERIES:
+        raise ValueError(f"неизвестный вид пересборки: {kind}")
+    rows = await analyzer._query(QUERIES[kind], head=[analyzer.storage_path, since])
     scanned = updated = unchanged = errors = 0
-    progress.subject(f"пересборка фактов проверок с {since} ({len(rows)})")
+    progress.subject(f"пересборка фактов ({kind}) с {since} ({len(rows)})")
     for r in rows:
         scanned += 1
         try:
