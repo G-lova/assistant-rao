@@ -825,65 +825,6 @@ async def reparse_facts_endpoint(req: ReparseFactsRequest,
     return {"task_id": task.id, "since": req.since, "kind": req.kind, "status": "queued"}
 
 
-class RecalcRequest(BaseModel):
-    """Разовый пересчёт карточек и организаций после исправлений расчёта (21.12.2026).
-
-    Attributes:
-        scopes: Охваты: ``ctr017`` — карточки с риском CTR-017; ``customer_mismatch`` — карточки, привязанные к
-            организации с другим ИНН заказчика, и их организации; ``all`` — все карточки с баллом.
-        force: Пересчитать и карточки с прежними входными данными (только в режиме отладки).
-        use_llm: Резюме пишет модель (иначе — шаблон, быстрее).
-        dry_run: Только отобрать и посчитать (в результате задачи — числа и примеры id), без пересчёта.
-        portion: Карточек в порции цепочки (по умолчанию ``RM_RECALC_PORTION``).
-    """
-
-    scopes: List[str] = Field(default_factory=lambda: ["ctr017", "customer_mismatch"])
-    force: bool = False
-    use_llm: bool = True
-    dry_run: bool = False
-    portion: Optional[int] = Field(default=None, ge=1, le=MAX_IDS)
-
-    @field_validator("scopes")
-    @classmethod
-    def _check_scopes(cls, v: List[str]) -> List[str]:
-        """Допустимые охваты, без повторов, хотя бы один."""
-        from risk_monitoring.recalc_scope import SCOPES
-
-        bad = [x for x in v if x not in SCOPES]
-        if bad or not v:
-            raise ValueError(f"scopes: допустимо {', '.join(SCOPES)}")
-        return list(dict.fromkeys(v))
-
-
-@router.post("/contracts/recalc", status_code=status.HTTP_202_ACCEPTED)
-async def recalc_contracts(req: RecalcRequest, x_api_database: str = Header(default="dev", alias="X-API-Database")):
-    """Ставит в очередь разовый пересчёт карточек и организаций, затронутых исправлениями расчёта.
-
-    Карточки отбираются во внешней БД по охватам и пересобираются по готовым результатам файлов и XML (без их
-    повторного анализа) цепочкой порций, последней — аналитика организаций охвата ``customer_mismatch``. Нужен на
-    проде, где нет доступа к контейнеру (аналог ``scripts/recompute_contracts``). Перед пересчётом CTR-017 —
-    ``POST /xml/reparse-facts`` с ``kind = executions``, иначе даты приёмки в фактах XML ещё старые.
-
-    Args:
-        req: Охваты и режимы.
-        x_api_database: Окружение внешней системы.
-
-    Returns:
-        dict: ``task_id`` (итог — ``GET /task/{task_id}``: ``by_scope``, ``contracts``, ``organisations``,
-        ``portions``, ``tasks``, ``last_task``).
-    """
-    if req.force and not Config.risk_monitoring_debug():
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
-                            detail="Пересчёт с force доступен только в режиме отладки (RISK_MONITORING_DEBUG)")
-    from risk_monitoring.tasks import rm_recalc_scope_task
-
-    task = rm_recalc_scope_task.apply_async(
-        kwargs={"environment": x_api_database, "scopes": req.scopes, "force": req.force, "use_llm": req.use_llm,
-                "dry_run": req.dry_run, "portion": req.portion},
-        queue="risk_monitoring")
-    return {"task_id": task.id, "scopes": req.scopes, "force": req.force, "dry_run": req.dry_run, "status": "queued"}
-
-
 # ---------------------------------------------------------------- срезы оценки на дату (этап 1, 30.11.2026)
 class SnapshotsSeedRequest(BaseModel):
     """Начальное заполнение срезов оценки.
