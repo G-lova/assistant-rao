@@ -989,4 +989,4 @@ ARBITRAJ_SUBJECT_MAX = 300      # символов предмета спора �
 # Скачивание файлов ЕИС риск-мониторинга через API внешней системы по ID (21.12.2026, risk_monitoring/eis_files_api.py):
 # GET /api/risk-monitoring/eis/files/{id} и /eis/archives/{id} с Bearer-токеном SYSTEM_BEARER_KEY вместо /storage/<путь>.
 # Окружения, где API выложено: ("stage",), затем ("stage", "prod"). Пусто — прежние адреса /storage/
-RM_EIS_FILES_API_ENVS: tuple = ()
+RM_EIS_FILES_API_ENVS: tuple = ("stage",)
