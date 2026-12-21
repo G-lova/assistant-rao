@@ -48,7 +48,7 @@ from configs import settings
 from risk_monitoring import (boilerplate, contract_printform, doc_kind, file_versions, norms, passport, pdf_text,
                              printform_passport, protocol_printform, risk_catalog, rm_sql, text_quality,
                              version_diff, xml_events)
-from risk_monitoring import progress
+from risk_monitoring import eis_files_api, progress
 from risk_monitoring.llm_json import prompt_version as _hash_version
 
 logger = get_logger(__name__)
@@ -407,8 +407,10 @@ class AIFileAnalyzer:
             List[Dict[str, Any]]: Строки ``files_meta.sql``.
         """
         # частями: 33 080 id одним запросом — 422 (08.12.2026)
-        return await rm_sql.fetch_rows(self.data_fetcher, "files_meta.sql", head=[self.storage_path], conv=_none,
+        rows = await rm_sql.fetch_rows(self.data_fetcher, "files_meta.sql", head=[self.storage_path], conv=_none,
                                        ids=file_ids)
+        # /storage/<путь> → /api/risk-monitoring/eis/files/{id}, если API включено для окружения (21.12.2026)
+        return [eis_files_api.with_file_url(r) for r in rows]
 
     async def _query(self, name: str, head: List[Any] = (), **lists: List[Any]) -> List[Dict[str, Any]]:
         """Выполняет запрос ``queries/rm/<name>`` и возвращает строки как словари."""
@@ -418,7 +420,7 @@ class AIFileAnalyzer:
     def _with_url(self, r: Dict[str, Any]) -> Dict[str, Any]:
         """Добавляет ссылку для скачивания: хранилище внешней системы (``path``) или ЕИС (``source_url``)."""
         r["url"] = f"{self.storage_path}{r['path']}" if r.get("path") else r.get("source_url")
-        return r
+        return eis_files_api.with_file_url(r)
 
     async def fetch_previous_versions(self, rows: List[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
         """Предыдущие версии файлов через diff вложений XML (``file_versions``).
@@ -525,7 +527,7 @@ class AIFileAnalyzer:
 
     async def _read_xml(self, archives: Any, x: Dict[str, Any]) -> Dict[str, Any]:
         """Читает XML из архива и возвращает нормализованное тело."""
-        _, _, body = xml_events.parse_xml(await archives.read(x["archive_url"], x["entry_name"]))
+        _, _, body = xml_events.parse_xml(await archives.read(x["archive_url"], x["entry_name"], x.get("eis_archive_id")))
         return body
 
     async def _current_xml(self, rows: List[Dict[str, Any]], archives: Any) -> Dict[int, Dict[str, Any]]:

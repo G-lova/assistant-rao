@@ -287,7 +287,7 @@ class XmlBatchTest(unittest.TestCase):
         bodies = {f"e{i}": body.replace(b"{n}", f"037310000{i}".encode()) for i in range(3)}
 
         class Arch:
-            async def read(self, url, entry):
+            async def read(self, url, entry, archive_id=None):
                 return bodies[entry]
 
             def close(self):

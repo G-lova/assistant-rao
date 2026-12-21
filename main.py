@@ -786,11 +786,14 @@ async def get_file_analysis(
         except Exception as e:
             logger.error(f"Ошибка загрузки даннных из БД: {str(e)}", exc_info=True)
         
+        # /storage/<путь> → /api/risk-monitoring/eis/files/{id}, если API файлов ЕИС включено для окружения
+        from risk_monitoring.eis_files_api import api_url as eis_api_url
+
         # Запускаем пайплайн
         file_processor = FileProcessor(http_manager, x_api_database)
         results = await file_processor.process_document(
             id=id, 
-            url=file_info["url"].iloc[0], 
+            url=eis_api_url(file_info["url"].iloc[0], "files", id), 
             contract_id=file_info["owner_number"].iloc[0], 
             source=file_info["xml_source_type"].iloc[0], 
             filename=file_info["file_name"].iloc[0], 

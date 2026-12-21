@@ -74,7 +74,7 @@ class AnalyzerLiteTest(unittest.TestCase):
         cache = types.SimpleNamespace(parsed={})
         a._cache = lambda: cache
 
-        async def read(url, name):
+        async def read(url, name, archive_id=None):
             return raw_by_id[url]
 
         a.archives = types.SimpleNamespace(read=read)

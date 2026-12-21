@@ -9,6 +9,7 @@ SELECT
     x.contract_number,
     x.risk_monitoring_contract_id,
     SUBSTRING_INDEX(x.entry_name, '_', 1) AS tag,
+    x.eis_archive_id,
     CONCAT(?, a.storage_path) AS archive_url
 FROM risk_monitoring_eis_xml_sources x
 JOIN risk_monitoring_eis_archives a ON a.id = x.eis_archive_id
