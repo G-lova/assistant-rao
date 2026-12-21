@@ -782,6 +782,49 @@ async def reparse_checks_endpoint(req: ReparseChecksRequest,
     return {"task_id": task.id, "since": req.since, "status": "queued"}
 
 
+class ReparseFactsRequest(ReparseChecksRequest):
+    """Повторная сборка фактов XML без модели (21.12.2026).
+
+    Attributes:
+        kind: ``executions`` — сведения об исполнении контрактов (даты подписания документов о приёмке для
+            фактической просрочки CTR-017); ``checks`` — документы контрольных проверок (как ``/checks/reparse``).
+    """
+
+    kind: str = "executions"
+
+    @field_validator("kind")
+    @classmethod
+    def _check_kind(cls, v: str) -> str:
+        """Допустимые виды."""
+        if v not in ("executions", "checks"):
+            raise ValueError("kind: executions или checks")
+        return v
+
+
+@router.post("/xml/reparse-facts", status_code=status.HTTP_202_ACCEPTED)
+async def reparse_facts_endpoint(req: ReparseFactsRequest,
+                                 x_api_database: str = Header(default="dev", alias="X-API-Database")):
+    """Ставит в очередь пересборку фактов XML за период без модели (меняется только ``ai_analysis.facts``).
+
+    ``kind = executions`` нужен после 21.12.2026: факты сведений об исполнении, разобранных раньше, не содержат
+    дат подписания документов о приёмке, и без них просрочка исполнения (CTR-017) не считается. После пересборки —
+    пересчёт оценок карточек (ежедневный прогон или ``force``).
+
+    Args:
+        req: Начало периода, режим записи, вид XML.
+        x_api_database: Окружение внешней системы.
+
+    Returns:
+        dict: ``task_id``, ``since``, ``kind``.
+    """
+    from risk_monitoring.tasks import rm_reparse_checks_task
+
+    task = rm_reparse_checks_task.apply_async(
+        kwargs={"environment": x_api_database, "since": req.since, "push": req.push, "kind": req.kind},
+        queue="risk_monitoring")
+    return {"task_id": task.id, "since": req.since, "kind": req.kind, "status": "queued"}
+
+
 # ---------------------------------------------------------------- срезы оценки на дату (этап 1, 30.11.2026)
 class SnapshotsSeedRequest(BaseModel):
     """Начальное заполнение срезов оценки.

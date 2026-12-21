@@ -28,12 +28,31 @@ class ExecutionTest(unittest.TestCase):
         self.assertIsNone(pp.execution_profile({"izvejenie": {"nmck": "1"}}))
 
     def test_delay(self):
-        """Просрочка однозтапного контракта → CTR-017 с уровнем по числу дней."""
-        ex = pp.execution_profile(_ds(plan_days="100", fact_days="140", fact="2026-08-01"), date(2026, 10, 28))
+        """Просрочка однозтапного контракта по дате подписания документа о приёмке (XML) → CTR-017 с уровнем по
+        числу дней (21.12.2026)."""
+        acc = {"date": "2026-08-09", "source": "deliveryAcceptDate", "xml_id": 7}
+        ex = pp.execution_profile(_ds(fact="2026-08-20"), date(2026, 10, 28), acc)
         self.assertEqual(ex["delay_days"], 40)
+        self.assertEqual((ex["fact_end"], ex["published_fact"]), ("2026-08-09", "2026-08-20"))
         r = pp.execution_risks(ex, settings)
         self.assertEqual([x["rule_id"] for x in r], ["CTR-017"])
         self.assertEqual(r[0]["level"], 0.6)
+        self.assertEqual(r[0]["evidence"][0]["src"], "xml:7")
+        self.assertIn("документ о приёмке подписан 2026-08-09", r[0]["description"])
+
+    def test_publication_date_is_not_execution(self):
+        """RM-001: дата размещения сведений (d_contr_fact, contr_srok_fact_days) — не фактическое исполнение: без
+        даты приёмки в XML просрочки нет, есть пометка."""
+        ex = pp.execution_profile(_ds(plan="2026-05-10", fact="2026-05-21", plan_days="30", fact_days="41"),
+                                  date(2026, 10, 28))
+        self.assertIsNone(ex["delay_days"])
+        self.assertFalse(ex["plan_passed_open"])
+        self.assertEqual(pp.execution_risks(ex, settings), [])
+        self.assertTrue(any("не установлена" in n for n in ex["notes"]))
+        # исполнено в срок по XML, хотя сведения размещены позже
+        ok = pp.execution_profile(_ds(plan="2026-05-10", fact="2026-05-21"), date(2026, 10, 28),
+                                  {"date": "2026-05-08"})
+        self.assertEqual(ok["delay_days"], 0)
 
     def test_multistage_no_delay(self):
         """У многоэтапного контракта фактический срок — срок этапа: просрочку не считаем."""

@@ -951,10 +951,11 @@ class AIFileAnalyzer:
 
         fz = risk_catalog.normalize_fz(row.get("fz_type"))
         law = f"{fz}-ФЗ" if fz else "закон не определён"
-        # редакция норм и положения заказчика — на дату закупки (извещения), без даты — на сегодня
+        # редакция норм и положения заказчика — на дату первой публикации извещения (21.12.2026: дата карточки —
+        # дата последней версии), без неё — на дату карточки, без даты — на сегодня
         from risk_monitoring import law_context
 
-        on = law_context.as_date(row.get("purchase_date"))
+        on = law_context.as_date(str(row.get("first_published") or "")[:10]) or law_context.as_date(row.get("purchase_date"))
         blocks: Dict[str, Any] = {"context": {}, "version": "", "meta": None}
 
         # Прошлая редакция: текст и diff нужны до анализа — от них зависит режим
@@ -1000,7 +1001,7 @@ class AIFileAnalyzer:
                 brand_text = "\n".join(candidates)
                 blocks = await self._law_blocks(document_id, fz, on, "docOpusObjectZacupFiles", row, embeddings_ok)
                 ctx = {"detected_type": type_info["detected_type"], "type_decode": type_decode, "summary": summary,
-                       "purchase": purchase, "law": law, "norms": norms.digest("docOpusObjectZacupFiles", fz),
+                       "purchase": purchase, "law": law, "norms": norms.digest("docOpusObjectZacupFiles", fz, on.isoformat() if on else None),
                        "note": "Переданы только строки описания объекта закупки с признаками товарного знака",
                        **blocks["context"]}
                 risk = await self._cached(document_id, "risk_analysis_print_form",
@@ -1062,12 +1063,12 @@ class AIFileAnalyzer:
                       if allowed else {"context": {}, "version": "", "meta": None})
             risk_context = {"detected_type": type_info.get("detected_type"), "type_decode": type_decode,
                             "summary": summary, "purchase": purchase, "law": law,
-                            "norms": norms.digest(type_info.get("detected_type"), fz), **blocks["context"]}
+                            "norms": norms.digest(type_info.get("detected_type"), fz, on.isoformat() if on else None), **blocks["context"]}
             # DOC-001 «нет раздела» модель не ищет: она видит документ частями; раздел проверяет сервис по
             # оглавлению всего текста (doc_sections)
             model_codes = [c for c in allowed if c != "DOC-001"]
             risk_version = (f"{self.versions['risk_analysis']}:{_hash_version(model_codes)}:"
-                            f"{norms.version(type_info.get('detected_type'), fz)}{blocks['version']}")
+                            f"{norms.version(type_info.get('detected_type'), fz, on.isoformat() if on else None)}{blocks['version']}")
             self._risk_version = risk_version
             prev_risk = (await self._get_cached(reuse_doc, "risk_analysis", risk_version, self.model)) if reuse_doc else None
             if prev_risk is not None:

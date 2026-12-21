@@ -25,6 +25,14 @@ SELECT
     c.number AS purchase_number,
     c.fz_type,
     c.date_public AS purchase_date,
+    -- первая публикация извещения по XML (21.12.2026): дата карточки — дата последней версии; редакции норм и
+    -- положения берутся на дату первого извещения
+    (SELECT MIN(JSON_UNQUOTE(JSON_EXTRACT(nx.ai_analysis, '$.facts.published_at')))
+     FROM risk_monitoring_eis_xml_sources nx
+     WHERE nx.risk_monitoring_contract_id = c.id
+       AND (nx.entry_name LIKE 'epNotification%' OR nx.entry_name LIKE 'fcsNotification%'
+            OR nx.entry_name LIKE 'purchaseNotice%')
+       AND nx.entry_name NOT LIKE '%Cancel%') AS first_published,
     JSON_UNQUOTE(JSON_EXTRACT(c.dataset, '$.owner.zak_inn')) AS customer_inn,
     JSON_UNQUOTE(JSON_EXTRACT(c.dataset, '$.owner.zak_kpp')) AS customer_kpp,
     c.risk_monitoring_organisation_id AS organisation_id,

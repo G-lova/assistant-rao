@@ -56,12 +56,21 @@ def _flag(v: Any) -> Optional[bool]:
 
 
 # ------------------------------------------------------------------ исполнение контракта
-def execution_profile(dataset: Dict[str, Any], today: Optional[date] = None) -> Optional[Dict[str, Any]]:
+def execution_profile(dataset: Dict[str, Any], today: Optional[date] = None,
+                      acceptance: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """Показатели исполнения контракта по данным ЕИС.
+
+    Фактическая дата исполнения (21.12.2026, реестр замечаний RM-001, RM-002) — только дата подписания документа о
+    приёмке из XML сведений об исполнении (``acceptance``). Поля карточки ``ispolnenie.d_contr_fact`` /
+    ``contr_srok_fact_days`` содержат дату РАЗМЕЩЕНИЯ сведений в ЕИС, ``procedure.delivery_accept_dt`` расходится с
+    XML приёмки: просрочка и запаздывание приёмки по ним не считаются. Нет даты подписания — просрочки нет
+    (``delay_days = None``), в пометках — «фактическая дата не установлена».
 
     Args:
         dataset: ``dataset`` карточки.
         today: Текущая дата (для «срок по плану прошёл, исполнение не завершено»).
+        acceptance: Даты приёмки по XML (:func:`contract_package.acceptance_from_xml`): ``date`` — последняя дата
+            подписания документа о приёмке, ``source`` — поле XML, ``xml_id``.
 
     Returns:
         Optional[Dict[str, Any]]: ``None`` — контракта ещё нет. Иначе: ``status``, ``price``, ``plan_end``,
@@ -76,21 +85,24 @@ def execution_profile(dataset: Dict[str, Any], today: Optional[date] = None) -> 
         return None
     status = _g(dataset, "contract_details", "contr_status")
     stages = int(_f(_g(dataset, "contract", "stages_count")) or 0) or None
-    plan_end, fact_end = _d(_g(dataset, "ispolnenie", "d_contr_plan")), _d(_g(dataset, "ispolnenie", "d_contr_fact"))
+    plan_end = _d(_g(dataset, "ispolnenie", "d_contr_plan"))
+    # дата размещения сведений об исполнении (поле карточки называется «фактической», но это публикация, RM-001)
+    published_fact = _d(_g(dataset, "ispolnenie", "d_contr_fact"))
+    acc = acceptance or {}
+    fact_end = _d(acc.get("date"))
     plan_days = _f(_g(dataset, "ispolnenie", "contr_srok_ispoln_days"))
-    fact_days = _f(_g(dataset, "ispolnenie", "contr_srok_fact_days"))
+    fact_days = None
     delay = None
     # фактический срок у многоэтапного контракта — срок этапа: сравнивать с плановым сроком контракта нельзя
     single = not stages or stages <= 1
-    if single and plan_days is not None and fact_days is not None:
-        delay = int(fact_days - plan_days)
-    elif single and plan_end and fact_end:
+    if single and plan_end and fact_end:
         delay = (fact_end - plan_end).days
     executed = _f(_g(dataset, "ispolnenie", "contr_zena_ispoln")) or _f(_g(dataset, "procedure", "fulfilment_sum"))
     paid = _f(_g(dataset, "procedure", "paid_sum"))
     if paid is None:
         paid = _f(_g(dataset, "ispolnenie", "contr_zena_viplat"))
-    accept, stage_end = _d(_g(dataset, "procedure", "delivery_accept_dt")), _d(_g(dataset, "procedure", "stage_end"))
+    # запаздывание приёмки — по дате подписания из XML; поле карточки delivery_accept_dt расходится с XML (RM-002)
+    accept, stage_end = fact_end, _d(_g(dataset, "procedure", "stage_end"))
     st = str(status or "").lower()
     terminated = bool(_g(dataset, "procedure", "term_code")) or "прекращ" in st
     # procedure.* в dataset — сведения об одном (последнем) этапе: final_stage = true значит «этап завершён», а не
@@ -100,6 +112,9 @@ def execution_profile(dataset: Dict[str, Any], today: Optional[date] = None) -> 
     out = {
         "status": status, "price": price,
         "plan_end": plan_end.isoformat() if plan_end else None, "fact_end": fact_end.isoformat() if fact_end else None,
+        "fact_end_source": (acc.get("source") or "deliveryAcceptDate") if fact_end else None,
+        "fact_end_xml_id": acc.get("xml_id") if fact_end else None,
+        "published_fact": published_fact.isoformat() if published_fact else None,
         "plan_days": int(plan_days) if plan_days is not None else None,
         "fact_days": int(fact_days) if fact_days is not None else None,
         "delay_days": delay if delay is not None and delay > 0 else 0 if delay is not None else None,
@@ -109,13 +124,17 @@ def execution_profile(dataset: Dict[str, Any], today: Optional[date] = None) -> 
         "stages": stages,
         "modified": bool(_g(dataset, "contract", "mod_reason_code")),
         "terminated": terminated, "completed": bool(completed),
-        "plan_passed_open": bool(plan_end and plan_end < today and not completed and not terminated and fact_end is None),
+        "plan_passed_open": bool(plan_end and plan_end < today and not completed and not terminated and fact_end is None
+                                 and published_fact is None),
         "notes": [],
     }
     if out["plan_passed_open"]:
         out["notes"].append(f"плановый срок {out['plan_end']} прошёл, сведений о завершении исполнения в ЕИС нет")
     if out["delay_days"]:
         out["notes"].append(f"исполнено с опозданием на {out['delay_days']} дн.")
+    if fact_end is None and (published_fact or completed):
+        out["notes"].append("фактическая дата исполнения не установлена: в XML нет даты подписания документа о приёмке "
+                            "(дата размещения сведений в ЕИС — не дата исполнения)")
     if out["acceptance_lag_days"]:
         out["notes"].append(f"приёмка позже окончания этапа на {out['acceptance_lag_days']} дн.")
     return out
@@ -140,11 +159,13 @@ def execution_risks(ex: Optional[Dict[str, Any]], cfg: Any) -> List[Dict[str, An
     if d > 0:
         level = next((lv for days, lv in cfg.EXECUTION_DELAY_LEVELS if d <= days), cfg.EXECUTION_DELAY_LEVELS[-1][1])
         out.append({"rule_id": "CTR-017", "title": risk_catalog.title("CTR-017"),
-                    "description": f"Контракт исполнен с опозданием на {d} дн. (план {ex.get('plan_days')} дн., "
-                                   f"факт {ex.get('fact_days')} дн.)",
+                    "description": f"Контракт исполнен с опозданием на {d} дн.: срок по контракту {ex.get('plan_end')}, "
+                                   f"документ о приёмке подписан {ex.get('fact_end')}",
                     "level": level, "confidence": 1.0, "law": None,
-                    "evidence": [{"src": "eis", "path": "ispolnenie.contr_srok_fact_days", "value": ex.get("fact_days")},
-                                 {"src": "eis", "path": "ispolnenie.contr_srok_ispoln_days", "value": ex.get("plan_days")}],
+                    "evidence": [{"src": f"xml:{ex.get('fact_end_xml_id')}" if ex.get("fact_end_xml_id") else "eis",
+                                  "path": f"docAcceptance.{ex.get('fact_end_source') or 'deliveryAcceptDate'}",
+                                  "value": ex.get("fact_end")},
+                                 {"src": "eis", "path": "ispolnenie.d_contr_plan", "value": ex.get("plan_end")}],
                     "verification_needed": ["Проверить, предъявлены ли поставщику пени за просрочку (ст. 34 44-ФЗ)"],
                     "source": "data"})
     es = ex.get("executed_share")

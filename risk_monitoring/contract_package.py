@@ -233,11 +233,17 @@ def build_passport(card: Dict[str, Any], dataset: Dict[str, Any], files: Sequenc
         "security": {"application": _g(dataset, "izvejenie", "obesp_znach_zaivka"),
                      "contract": _g(dataset, "izvejenie", "obesp_znach_con"),
                      "warranty": _g(dataset, "izvejenie", "obesp_znach_gar")},
-        "dates": {"published": _g(dataset, "izvejenie", "dt"), "applications_end": _g(dataset, "izvejenie", "dt_kon"),
+        # first_published — первая публикация извещения по XML (21.12.2026, реестр замечаний: дата карточки — дата
+        # последней версии, у закупок конца года она попадает в следующий год); published — поле карточки
+        "dates": {"published": _g(dataset, "izvejenie", "dt"), "first_published": first_published(xmls),
+                  "applications_end": _g(dataset, "izvejenie", "dt_kon"),
                   "contract": _g(dataset, "contract_details", "contr_data"),
                   "execution_plan": _g(dataset, "ispolnenie", "d_contr_plan"),
                   "execution_fact": _g(dataset, "ispolnenie", "d_contr_fact")},
         "contract_status": _g(dataset, "contract_details", "contr_status"),
+        # заказчик извещения ЕИС ≠ заказчик карточки (21.12.2026, реестр замечаний — неверная привязка закупки к
+        # организации): сведения для сверки, не риск
+        "customer_mismatch": customer_mismatch(_g(dataset, "owner", "zak_inn"), xmls),
         "customer": {"organisation_id": card.get("organisation_id"), "inn": _g(dataset, "owner", "zak_inn"),
                      "kpp": _g(dataset, "owner", "zak_kpp"), "name": _g(dataset, "owner", "zak_name_krat"),
                      "region": _g(dataset, "owner", "region")},
@@ -632,6 +638,56 @@ def latest_xml(xmls: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return list(best.values())
 
 
+NOTICE_TAG_RE = re.compile(r"^(epNotification|fcsNotification|purchaseNotice)(?!.*Cancel)", re.I)
+
+
+def first_published(xmls: Sequence[Dict[str, Any]]) -> Optional[str]:
+    """Дата первой публикации извещения: минимальная дата размещения среди всех версий извещения карточки (без
+    отмен). ``None`` — XML извещения нет (реестр замечаний: «не найдено исходное извещение»)."""
+    days = sorted(str(x.get("published_at"))[:10] for x in xmls or []
+                  if NOTICE_TAG_RE.match(str(x.get("xml_tag") or "")) and as_date(str(x.get("published_at") or "")[:10]))
+    return days[0] if days else None
+
+
+def customer_mismatch(card_inn: Any, xmls: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Заказчик первой версии извещения по XML отличается от ИНН заказчика карточки.
+
+    Returns:
+        Optional[Dict[str, Any]]: ``card_inn``, ``notice_inn``, ``xml_id``; ``None`` — совпадает или сравнить не с чем.
+    """
+    ci = str(card_inn or "").strip()
+    notices = sorted((x for x in xmls or [] if NOTICE_TAG_RE.match(str(x.get("xml_tag") or "")) and x.get("fact_customer_inn")),
+                     key=lambda x: (str(x.get("published_at") or ""), int(x.get("id") or 0)))
+    if not ci or not notices:
+        return None
+    first = notices[0]
+    ni = str(first.get("fact_customer_inn")).strip()
+    return None if ni == ci else {"card_inn": ci, "notice_inn": ni, "xml_id": first.get("id")}
+
+
+def acceptance_from_xml(xmls: Sequence[Dict[str, Any]], on: Optional[date] = None) -> Optional[Dict[str, Any]]:
+    """Последняя дата подписания документа о приёмке по XML сведений об исполнении (21.12.2026, RM-001 / RM-002).
+
+    Берётся максимум ``facts.accept_date`` среди всех версий XML карточки (сведения об исполнении размещаются по
+    каждому документу о приёмке; следующая версия не всегда повторяет прежние); с датой анализа ``on`` — только
+    даты не позже неё.
+
+    Returns:
+        Optional[Dict[str, Any]]: ``date``, ``source``, ``xml_id``; ``None`` — дат приёмки в XML нет (XML разобраны до
+        21.12.2026 — пересобрать факты: ``POST /risk-monitoring/xml/reparse-facts``).
+    """
+    best = None
+    for x in xmls:
+        d = as_date(str(x.get("accept_date") or "")[:10])
+        if not d or (on and d > on):
+            continue
+        if best is None or d > best[0]:
+            best = (d, x.get("accept_date_source"), x.get("id"))
+    if not best:
+        return None
+    return {"date": best[0].isoformat(), "source": best[1] or "deliveryAcceptDate", "xml_id": best[2]}
+
+
 def event_risks(xmls: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Риски событий по последним версиям документов ЕИС (``source = ai_event`` / ``rule``)."""
     out = []
@@ -872,7 +928,8 @@ def clause_risks(clause: Optional[Dict[str, Any]], p: Dict[str, Any], settings: 
     """
     if not clause or p.get("fz") != 223 or not getattr(settings, "CLAUSE_398_ENABLED", True):
         return []
-    published = as_date(str((p.get("dates") or {}).get("published") or "")[:10])
+    dates = p.get("dates") or {}
+    published = as_date(str(dates.get("first_published") or dates.get("published") or "")[:10])
     since = as_date(getattr(settings, "CLAUSE_398_FROM", "2027-03-01"))
     law = as_date(getattr(settings, "CLAUSE_398_LAW_DATE", "2026-12-16"))
     if not published or published < since:
@@ -1377,7 +1434,7 @@ def build_contract_analysis(*, card: Dict[str, Any], files: Sequence[Dict[str, A
     fav = favourite_supplier(p, supplier_counts, settings)
     from risk_monitoring import control_checks, purchase_profiles
 
-    execution = purchase_profiles.execution_profile(dataset, on)
+    execution = purchase_profiles.execution_profile(dataset, on, acceptance_from_xml(xmls, on))
     # признаки сговора по заявкам итогового протокола (collusion.py, 10.12.2026); на дату — протоколы до неё
     from risk_monitoring import collusion
 

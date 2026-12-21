@@ -68,6 +68,24 @@ def earliest_since(until: str, months: int = 60) -> str:
     return (_date(y, m, d) + _td(days=1)).isoformat()
 
 
+def split_foreign(rows: List[Dict[str, Any]], inn: Optional[str]) -> tuple:
+    """Закупки организации и «чужие»: ИНН заказчика в данных закупки (``owner.zak_inn``) известен и не совпадает с
+    ИНН организации, к которой внешняя система привязала карточку (21.12.2026, реестр замечаний — неверная
+    привязка закупки к организации). Без ИНН в данных закупка остаётся своей.
+
+    Returns:
+        tuple: ``(свои, чужие)``.
+    """
+    own_inn = str(inn or "").strip()
+    if not own_inn:
+        return list(rows), []
+    mine, foreign = [], []
+    for r in rows:
+        ci = str(r.get("customer_inn") or "").strip()
+        (foreign if ci and ci != own_inn else mine).append(r)
+    return mine, foreign
+
+
 def in_window(rows: List[Dict[str, Any]], since: str) -> List[Dict[str, Any]]:
     """Закупки, опубликованные не раньше ``since``. Строка без ``date_public`` остаётся: SQL уже отобрал её по
     периоду (``customer_contracts.sql`` / ``supplier_contracts.sql``)."""
@@ -335,6 +353,12 @@ class OrgAnalyzer:
         if "customer" in self.roles:
             ids = {int(g["id"]) for g in t["customer_rows"]}
             mine = [c for c in customer_contracts if c.get("organisation_id") is not None and int(c["organisation_id"]) in ids]
+            # закупки, привязанные к организации, но с другим заказчиком в данных ЕИС (21.12.2026, реестр замечаний:
+            # 16 подтверждённых случаев «ИНН заказчика в извещении ≠ ИНН организации карточки»): в профиль
+            # заказчика не берутся, номера — в foreign_purchases для сверки
+            mine, foreign = split_foreign(mine, t["inn"])
+            if foreign:
+                progress.note(f"чужих закупок (заказчик по ЕИС — другой ИНН): {len(foreign)}")
             if mine:
                 sec = org_profile.customer_section(mine, black, settings, org_profile.previous_customer_score(prev),
                                                    complaint_items=self._until(org_profile.complaints(
@@ -344,6 +368,10 @@ class OrgAnalyzer:
                                                        getattr(self, "checks", []), t["inn"],
                                                        [c.get("number") for c in mine]),
                                                    egrul_profiles=getattr(self, "egrul", None), inn=t["inn"])
+                if foreign:
+                    sec["foreign_purchases"] = [{"card_id": c.get("id"), "number": c.get("number"),
+                                                 "customer_inn": c.get("customer_inn")} for c in foreign[:50]]
+                    sec["foreign_purchases_total"] = len(foreign)
                 self._arbitration(sec, t["inn"], "customer", mine)
                 progress.note(f"заказчик: закупок {len(mine)}, рисков {len(sec['risks'])}, балл {sec['score']}")
                 async with progress.step("резюме заказчика"):
