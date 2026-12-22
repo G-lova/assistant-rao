@@ -170,7 +170,7 @@ class OwnerXmlTest(unittest.TestCase):
         class Archives:
             """``ArchiveCache`` прогона."""
 
-            async def read(self, url, entry):
+            async def read(self, url, entry, archive_id=None):
                 return CONTRACT_XML.encode("utf-8")
 
         async def query(name, **kw):

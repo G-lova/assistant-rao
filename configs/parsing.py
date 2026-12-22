@@ -1239,6 +1239,14 @@ class CloudStorageParser(EISSoapMixin):
             await self.rate_limiter.acquire()
             
             headers = {"User-Agent": "Mozilla/5.0 (compatible; procurement-checker/1.0)"}
+            # API файлов ЕИС внешней системы (/api/risk-monitoring/eis/…, 21.12.2026) — Bearer-токен площадки;
+            # к остальным адресам заголовок не добавляется
+            from risk_monitoring.eis_files_api import auth_headers
+            api_auth = auth_headers(url)
+            if api_auth:
+                # адрес без токена: видно в журнале, что файл идёт через API, а не через /storage/
+                logger.info(f"Скачивание через API файлов ЕИС: {url}")
+            headers.update(api_auth)
             session = self.http_manager.get_session()
             async with session.get(
                 url,

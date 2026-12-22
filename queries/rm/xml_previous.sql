@@ -6,6 +6,7 @@ SELECT
     p.id,
     p.entry_name,
     p.eis_version,
+    p.eis_archive_id,
     CONCAT(?, a.storage_path) AS archive_url
 FROM risk_monitoring_eis_xml_sources x
 JOIN risk_monitoring_eis_xml_sources p

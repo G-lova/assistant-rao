@@ -105,12 +105,14 @@ class ArchiveCache:
         self.max_open = max(1, int(getattr(settings, "RM_MAX_OPEN_ARCHIVES", 64)))
         self._zips_lock = threading.Lock()
 
-    async def read(self, url: str, entry_name: str) -> bytes:
+    async def read(self, url: str, entry_name: str, archive_id: Any = None) -> bytes:
         """Байты XML из архива.
 
         Args:
-            url: Ссылка на архив в хранилище внешней системы.
+            url: Ссылка на архив в хранилище внешней системы (``/storage/<путь>``).
             entry_name: Путь XML внутри ZIP.
+            archive_id: ``risk_monitoring_eis_archives.id``: если для окружения включено API файлов ЕИС, архив
+                скачивается по ``/api/risk-monitoring/eis/archives/{id}`` (:mod:`risk_monitoring.eis_files_api`).
 
         Returns:
             bytes: Содержимое XML.
@@ -118,11 +120,16 @@ class ArchiveCache:
         Raises:
             FileNotFoundError: Архив не скачался или в нём нет такого XML.
         """
+        from risk_monitoring.eis_files_api import api_url
+
+        target = api_url(url, "archives", archive_id)
+        # имя для временного файла: у адреса API последний сегмент — ID, поэтому имя задаётся явно
+        name = f"archive-{int(archive_id)}.zip" if target != url else (url.rsplit("/", 1)[-1] or "archive.zip")
+        url = target
         lock = self.locks.setdefault(url, asyncio.Lock())
         async with lock:
             if url not in self.paths:
-                res = await self.parser._download_http_file(url=url, source="inner_archives",
-                                                             original_filename=url.rsplit("/", 1)[-1] or "archive.zip")
+                res = await self.parser._download_http_file(url=url, source="inner_archives", original_filename=name)
                 if not res or res.get("status") != "success":
                     raise FileNotFoundError(f"архив не скачан: {(res or {}).get('error')}")
                 self.paths[url] = res["file_path"]
@@ -387,7 +394,7 @@ class XmlEventAnalyzer:
         key = int(x["id"])
         if key not in c.parsed:
             try:
-                raw = await self.archives.read(x["archive_url"], x["entry_name"])
+                raw = await self.archives.read(x["archive_url"], x["entry_name"], x.get("eis_archive_id"))
                 if len(raw) > xml_events.MAX_XML_BYTES:
                     # большой XML: потоком, с урезанием повторов (поля версий потом не сравниваются)
                     tag, version, body = await asyncio.to_thread(xml_events.parse_xml_lite, raw)

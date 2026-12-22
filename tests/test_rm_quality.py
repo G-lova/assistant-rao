@@ -783,7 +783,7 @@ class Run1015bTest(unittest.TestCase):
                     {"id": 3199, "source_url": "https://z/print?id=1", "rm_status": "completed"}]
 
         class Arch:
-            async def read(self, url, entry):
+            async def read(self, url, entry, archive_id=None):
                 return body
 
         xa._query, xa.archives = query, Arch()
