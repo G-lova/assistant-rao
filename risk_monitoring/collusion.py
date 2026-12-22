@@ -370,7 +370,9 @@ def rotation(contracts: Sequence[Dict[str, Any]], cfg: Any, competitive: Any) ->
 
     Returns:
         List[Dict[str, Any]]: По группе ОКПД2: ``okpd2``, ``purchases``, ``winners`` (``inn``, ``name``, ``wins``),
-        ``share``, ``max_streak``, ``avg_discount_pct``, ``contract_ids``.
+        ``share``, ``max_streak``, ``avg_discount_pct``, ``contract_ids``, ``contract_winners`` — по каждой закупке
+        из ``contract_ids`` (тот же порядок): ``contract_id``, ``supplier_inn``, ``date_public`` (22.12.2026: лента
+        побед дашборда без ожидания анализа карточек; победитель — из данных карточки, как и в расчёте ротации).
     """
     groups: Dict[str, List[Dict[str, Any]]] = {}
     for c in contracts:
@@ -411,7 +413,11 @@ def rotation(contracts: Sequence[Dict[str, Any]], cfg: Any, competitive: Any) ->
             out.append({"okpd2": okpd, "purchases": len(rows), "share": round(share, 3), "max_streak": best,
                         "avg_discount_pct": avg,
                         "winners": [{"inn": i, "name": names.get(i), "wins": wins[i]} for i in group],
-                        "contract_ids": [c.get("id") for c in rows][:30]})
+                        "contract_ids": [c.get("id") for c in rows][:30],
+                        "contract_winners": [{"contract_id": c.get("id"),
+                                              "supplier_inn": str(c["supplier_inn"]).strip(),
+                                              "date_public": str(c.get("date_public") or "")[:10] or None}
+                                             for c in rows][:30]})
     return out
 
 

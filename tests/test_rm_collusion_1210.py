@@ -163,6 +163,10 @@ class OrgSignalsTest(unittest.TestCase):
         self.assertEqual(len(rot), 1)
         self.assertEqual(rot[0]["okpd2"], "26")
         self.assertEqual(rot[0]["max_streak"], 1)
+        # победитель по каждой закупке группы — рядом с contract_ids, в том же порядке (22.12.2026)
+        self.assertEqual([w["contract_id"] for w in rot[0]["contract_winners"]], rot[0]["contract_ids"])
+        self.assertEqual(rot[0]["contract_winners"][0],
+                         {"contract_id": 0, "supplier_inn": "7700000001", "date_public": "2026-01-01"})
 
     def test_no_rotation_when_streak_or_discount(self):
         inns = ["7700000001"] * 3 + ["7700000002"] * 3
