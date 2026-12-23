@@ -1890,7 +1890,8 @@ def rm_reparse_checks_task(self, environment: str, since: str, push: bool = True
         async with HTTPClientManager(timeout=180.0) as mgr:
             analyzer = XmlEventAnalyzer(mgr, environment, push_results=push, use_llm=False)
             try:
-                return await reparse_checks.reparse(analyzer, since, push=push, kind=kind)
+                # запас 10 мин до soft_time_limit: остановиться и вернуть счётчики, а не упасть по лимиту
+                return await reparse_checks.reparse(analyzer, since, push=push, kind=kind, budget_sec=10500 - 600)
             finally:
                 if getattr(analyzer, "own_archives", True):
                     analyzer.archives.close()

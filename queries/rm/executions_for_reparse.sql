@@ -3,6 +3,9 @@
 -- (xml_events.acceptance_facts) нужны для фактической просрочки исполнения (CTR-017) вместо даты размещения.
 -- contractProcedure (и 615, ЦРК ce*ContractExecution*), только привязанные к карточкам.
 -- Биндинги: storage_path (префикс пути архива), затем начало периода (дата).
+-- 23.12.2026: XML, где дата приёмки уже записана (facts.accept_date_source), пропускаются — повторный запуск
+-- продолжает с недоделанных (на проде пересборка не укладывалась в лимит задачи). Порядок — по архиву, чтобы
+-- каждый ZIP скачивался один раз.
 SELECT
     x.id,
     x.entry_name,
@@ -20,4 +23,5 @@ WHERE (x.entry_name LIKE 'contractProcedure%'
   AND x.entry_name NOT LIKE 'contractProcedureCancel%'
   AND x.risk_monitoring_contract_id IS NOT NULL
   AND COALESCE(x.created_at, x.updated_at) >= ?
-ORDER BY x.id
+  AND JSON_EXTRACT(x.ai_analysis, '$.facts.accept_date_source') IS NULL
+ORDER BY x.eis_archive_id, x.id

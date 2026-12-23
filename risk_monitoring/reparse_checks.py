@@ -15,7 +15,9 @@
 как у остального API, заголовком ``X-API-Database``), поэтому выкладка через CI/CD достаточна: отдельный скрипт в
 контейнере прода не нужен.
 """
+import asyncio
 import json
+import time
 from typing import Any, Dict, Optional
 
 from risk_monitoring import progress, xml_events
@@ -59,43 +61,77 @@ def rebuilt_ai_analysis(current: Any, tag: str, body: Dict[str, Any]) -> Optiona
     return new
 
 
+def _now() -> float:
+    """Монотонные часы (отдельной функцией — подменяется в тестах, не трогая часы цикла asyncio)."""
+    return time.monotonic()
+
+
 QUERIES = {"checks": "checks_for_reparse.sql", "executions": "executions_for_reparse.sql"}
 
 
-async def reparse(analyzer: Any, since: str, *, push: bool = True, kind: str = "checks") -> Dict[str, Any]:
-    """Пересобирает факты проверок за период и записывает изменившиеся обратно.
+async def reparse(analyzer: Any, since: str, *, push: bool = True, kind: str = "checks",
+                  budget_sec: Optional[float] = None, concurrency: Optional[int] = None) -> Dict[str, Any]:
+    """Пересобирает факты XML за период и записывает изменившиеся обратно.
 
     Переиспользует низкоуровневые средства :class:`xml_event_analyzer.XmlEventAnalyzer`: ``_query`` (чтение из
     внешней БД), ``_parse`` (чтение и разбор XML из архива) и ``risk_api.patch_ai_analysis`` (запись только
     ``ai_analysis``). Своего транспорта и SQL не заводит. Анализатор создавать с ``use_llm=False``.
+
+    23.12.2026: XML обрабатываются параллельно (``concurrency``, по умолчанию ``RM_REPARSE_CONCURRENCY``), разобранное
+    тело XML сразу освобождается, а по исчерпании ``budget_sec`` пересборка останавливается и возвращает счётчики
+    с ``stopped = True`` вместо падения задачи по лимиту времени. Каждый XML записывается сразу, поэтому повторный
+    запуск продолжает: для ``executions`` уже пересобранные XML отбираются запросом заново не будут.
 
     Args:
         analyzer: Экземпляр ``XmlEventAnalyzer``.
         since: Начало периода ``ГГГГ-ММ-ДД``.
         push: Записывать результат (``False`` — только посчитать, для проверки).
         kind: Какие XML: ``checks`` — документы проверок, ``executions`` — сведения об исполнении контрактов.
+        budget_sec: Время на пересборку, с (``None`` — без ограничения).
+        concurrency: Сколько XML обрабатывать одновременно.
 
     Returns:
-        Dict[str, Any]: ``scanned`` (просмотрено), ``updated`` (переписано), ``unchanged``, ``errors``.
+        Dict[str, Any]: ``total`` (отобрано), ``scanned`` (просмотрено), ``updated`` (переписано), ``unchanged``,
+        ``errors``, ``stopped`` (остановлено по времени), ``left`` (не просмотрено).
     """
+    from configs import settings
+
     # два позиционных биндинга без list-маркеров: префикс пути архива (CONCAT) и начало периода
     if kind not in QUERIES:
         raise ValueError(f"неизвестный вид пересборки: {kind}")
     rows = await analyzer._query(QUERIES[kind], head=[analyzer.storage_path, since])
-    scanned = updated = unchanged = errors = 0
+    cnt = {"scanned": 0, "updated": 0, "unchanged": 0, "errors": 0}
+    deadline = _now() + budget_sec if budget_sec else None
+    stopped = False
+    sem = asyncio.Semaphore(max(1, int(concurrency or getattr(settings, "RM_REPARSE_CONCURRENCY", 8))))
     progress.subject(f"пересборка фактов ({kind}) с {since} ({len(rows)})")
-    for r in rows:
-        scanned += 1
-        try:
-            tag, _, body, _ = await analyzer._parse(r)
-            new_ai = rebuilt_ai_analysis(r.get("ai_analysis"), tag, body)
-            if new_ai is None:
-                unchanged += 1
-                continue
-            if push:
-                await analyzer.risk_api.patch_ai_analysis(EXTERNAL_TABLE, int(r["id"]), new_ai)
-            updated += 1
-        except Exception as e:  # noqa: BLE001 — один битый XML не должен останавливать пересборку
-            errors += 1
-            progress.note(f"XML {r.get('id')}: {e}")
-    return {"scanned": scanned, "updated": updated, "unchanged": unchanged, "errors": errors}
+
+    async def one(r: Dict[str, Any]) -> None:
+        """Один XML: разбор, сравнение фактов, запись изменившегося."""
+        nonlocal stopped
+        async with sem:
+            if deadline is not None and _now() > deadline:
+                stopped = True
+                return
+            cnt["scanned"] += 1
+            try:
+                tag, _, body, _ = await analyzer._parse(r)
+                new_ai = rebuilt_ai_analysis(r.get("ai_analysis"), tag, body)
+                if new_ai is None:
+                    cnt["unchanged"] += 1
+                    return
+                if push:
+                    await analyzer.risk_api.patch_ai_analysis(EXTERNAL_TABLE, int(r["id"]), new_ai)
+                cnt["updated"] += 1
+            except Exception as e:  # noqa: BLE001 — один битый XML не должен останавливать пересборку
+                cnt["errors"] += 1
+                progress.note(f"XML {r.get('id')}: {e}")
+            finally:
+                # тело XML больше не нужно: без этого за прогон в памяти копятся все разобранные XML
+                cache = getattr(analyzer, "_cache", None)
+                if callable(cache):
+                    getattr(cache(), "parsed", {}).pop(int(r["id"]), None)
+                r.pop("ai_analysis", None)
+
+    await asyncio.gather(*(one(r) for r in rows))
+    return {"total": len(rows), **cnt, "stopped": stopped, "left": len(rows) - cnt["scanned"]}
