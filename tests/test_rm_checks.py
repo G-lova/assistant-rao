@@ -148,3 +148,80 @@ class CheckRisksTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _xml(tag, result_num, check_num=None, ver=1, purchases=("0111200000126000001",), result="VIOLATIONS"):
+    """XML результата / отмены проверки (схема 16.3, сокращённо)."""
+    orders = "".join(f"<purchase><purchaseNumber>{p}</purchaseNumber></purchase>" for p in purchases)
+    base = (f"<base><unplannedCheck><regNumber>{check_num}</regNumber><orders>{orders}</orders>"
+            f"<checkResult>{result}</checkResult></unplannedCheck></base>") if check_num else ""
+    return (f'<ns3:export xmlns:ns3="http://zakupki.gov.ru/oos/export/1"><ns3:{tag}>'
+            f"<commonInfo><regNumber>{result_num}</regNumber><versionNumber>{ver}</versionNumber></commonInfo>"
+            f"{base}</ns3:{tag}></ns3:export>").encode()
+
+
+def _row(xml_id, xml):
+    """Строка как из checks_recent.sql: id + facts."""
+    tag, _, body = xe.parse_xml(xml)
+    return {"id": xml_id, **xe.extract_facts(tag, body)}
+
+
+class ResultsAndCancelsTest(unittest.TestCase):
+    """Ключ по номеру результата и отмены результата / проверки (23.12.2026, ТЗ «ЦРК и проверки ЕИС»)."""
+
+    CHECK = "202600100161017928"
+    R1, R2 = "202600100161018156", "202600100161018157"
+
+    def test_result_number_and_cancel_facts(self):
+        f = _row(1, _xml("checkResult", self.R1, self.CHECK))
+        self.assertEqual((f["check_number"], f["check_result_number"]), (self.CHECK, self.R1))
+        c = _row(2, _xml("checkResultCancel", self.R1))
+        self.assertEqual((c["check_cancel"], c["check_result_number"]), ("result", self.R1))
+        u = _row(3, _xml("unplannedCheckCancel", self.CHECK))
+        self.assertEqual((u["check_cancel"], u["check_number"]), ("check", self.CHECK))
+
+    def test_two_results_of_one_check_kept(self):
+        rows = [_row(1, _xml("checkResult", self.R1, self.CHECK)), _row(2, _xml("checkResult", self.R2, self.CHECK))]
+        self.assertEqual({c["number"] for c in cc.normalize(rows)}, {self.R1, self.R2})
+
+    def test_result_cancel_removes_only_that_result_in_any_order(self):
+        res = [_row(1, _xml("checkResult", self.R1, self.CHECK)), _row(2, _xml("checkResult", self.R2, self.CHECK))]
+        cancel = _row(3, _xml("checkResultCancel", self.R1))
+        for rows in (res + [cancel], [cancel] + res):
+            self.assertEqual([c["number"] for c in cc.normalize(rows)], [self.R2])
+
+    def test_check_cancel_removes_all_results(self):
+        rows = [_row(1, _xml("checkResult", self.R1, self.CHECK)), _row(2, _xml("checkResult", self.R2, self.CHECK)),
+                _row(3, _xml("unplannedCheckCancel", self.CHECK))]
+        self.assertEqual(cc.normalize(rows), [])
+
+    def test_new_version_replaces_list_and_conflict(self):
+        v1 = _row(1, _xml("checkResult", self.R1, self.CHECK, 1, ("0111200000126000001", "0111200000126000002")))
+        v2 = _row(2, _xml("checkResult", self.R1, self.CHECK, 2, ("0111200000126000002",)))
+        got = cc.normalize([v2, v1])
+        self.assertEqual(got[0]["purchases"], {"0111200000126000002"})  # 2 → 1 закупка, поздняя редакция старше
+        other = _row(3, _xml("checkResult", self.R1, self.CHECK, 2, ("0111200000126000003",)))
+        self.assertEqual(cc.normalize([v1, v2, other]), [])  # два разных XML версии 2 — не учитываем
+        v3 = _row(4, _xml("checkResult", self.R1, self.CHECK, 3, ("0111200000126000003",)))
+        self.assertEqual(len(cc.normalize([v1, v2, other, v3])), 1)  # более высокая редакция разрешает
+        self.assertEqual(len(cc.normalize([v1, dict(v1, id=9)])), 1)  # тот же XML из другого архива
+
+    def test_old_facts_without_result_number(self):
+        """Факты до 23.12.2026 (без номера результата): ключ — номер проверки, как раньше."""
+        old = {"id": 1, "check_number": self.CHECK, "check_result": "violations", "check_purchases": ["1"]}
+        self.assertEqual(cc.normalize([old])[0]["number"], self.CHECK)
+
+
+class AffectedPurchasesTest(unittest.TestCase):
+    """Закупки к пересчёту по документам проверок дня: выбывшие из редакции и снятые отменой (23.12.2026)."""
+
+    def test_dropped_and_cancelled(self):
+        R, C = "202600100161018156", "202600100161017928"
+        v1 = _row(1, _xml("checkResult", R, C, 1, ("0111200000126000001", "0111200000126000002")))
+        v2 = _row(2, _xml("checkResult", R, C, 2, ("0111200000126000002",)))
+        self.assertEqual(cc.affected_purchases([v2], [v1, v2]), ["0111200000126000001", "0111200000126000002"])
+        cancel = _row(3, _xml("checkResultCancel", R))
+        self.assertEqual(cc.affected_purchases([cancel], [v1]), ["0111200000126000001", "0111200000126000002"])
+        whole = _row(4, _xml("unplannedCheckCancel", C))
+        self.assertEqual(cc.affected_purchases([whole], [v2]), ["0111200000126000002"])
+        self.assertTrue(cc.is_check_row(cancel) and cc.is_check_row(whole) and not cc.is_check_row({"x": 1}))

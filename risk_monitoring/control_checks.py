@@ -33,42 +33,100 @@ def _flag(v: Any) -> bool:
 
 
 def normalize(rows: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Проверки из строк ``checks_recent.sql`` или из ``facts`` событий прогона — без повторов по номеру.
+    """Действующие результаты проверок из строк ``checks_recent.sql`` или из ``facts`` событий прогона.
 
     Args:
         rows: Строки запроса (поля ``check_*``) или ``facts`` XML (те же имена) с ``id``.
 
     Returns:
-        List[Dict[str, Any]]: ``xml_id``, ``number``, ``result``, ``prescription``, ``date``, ``subjects``,
-        ``purchases`` (множество), ``customer_inns`` (множество).
+        List[Dict[str, Any]]: ``xml_id``, ``number`` (номер результата, у старых фактов — номер проверки),
+        ``check_number``, ``result``, ``prescription``, ``date``, ``subjects``, ``purchases`` (множество),
+        ``customer_inns`` (множество).
 
-    При нескольких строках с одним ``check_number`` выбирается актуальная детерминированно: по наибольшей
-    редакции (``check_version``), затем по поздней дате. Без этого при отсутствии ``ORDER BY`` в запросе
-    побеждала случайная строка.
+    Правила (23.12.2026, ТЗ «ЦРК и проверки ЕИС» от 22.12.2026, раздел 3):
+
+    - ключ — номер результата (``check_result_number``): у одной проверки несколько самостоятельных результатов;
+      у фактов, разобранных до 23.12.2026, номера результата нет — ключ по номеру проверки, как раньше;
+    - редакция — наибольшая ``check_version`` заменяет весь список закупок результата, при равной — поздняя дата;
+      одинаковый XML из разных архивов не умножает результат;
+    - две разные редакции с одним номером версии — конфликт, результат не учитывается до однозначной редакции;
+    - ``checkResultCancel`` снимает результат по его номеру, ``unplannedCheckCancel`` — все результаты проверки
+      (в любом порядке поступления: отмена применяется после отбора редакций).
     """
     out: Dict[str, Dict[str, Any]] = {}
     rank: Dict[str, Tuple[int, str]] = {}
+    conflict: set = set()
+    cancel_results: set = set()
+    cancel_checks: set = set()
     for r in rows or []:
-        num = r.get("check_number")
+        kind = r.get("check_cancel")
+        if kind == "result" and r.get("check_result_number"):
+            cancel_results.add(str(r["check_result_number"]))
+            continue
+        if kind == "check" and r.get("check_number"):
+            cancel_checks.add(str(r["check_number"]))
+            continue
+        check = str(r.get("check_number") or "") or None
+        num = str(r.get("check_result_number") or "") or check
         if not num:
             continue
-        num = str(num)
         date = str(r.get("check_decision_date") or r.get("event_at") or "")[:10] or None
         try:
             ver = int(r.get("check_version")) if r.get("check_version") not in (None, "") else -1
         except (TypeError, ValueError):
             ver = -1
+        item = {"xml_id": r.get("id") or r.get("xml_id"), "number": num, "check_number": check,
+                "result": r.get("check_result"), "prescription": _flag(r.get("check_prescription")),
+                "date": date,
+                "subjects": [s for s in _list(r.get("check_subjects")) if isinstance(s, dict)],
+                "purchases": {str(p) for p in _list(r.get("check_purchases"))},
+                "customer_inns": {str(i) for i in _list(r.get("check_customer_inns"))}}
+        if num in rank and ver >= 0 and ver == rank[num][0]:
+            prev = out[num]
+            same = (prev["result"], prev["prescription"], prev["purchases"]) == \
+                   (item["result"], item["prescription"], item["purchases"])
+            if not same:
+                conflict.add((num, ver))  # две разные редакции одной версии — нужен разбор
+                continue
         key = (ver, date or "")
         if num in rank and key < rank[num]:
             continue
         rank[num] = key
-        out[num] = {"xml_id": r.get("id") or r.get("xml_id"), "number": num,
-                    "result": r.get("check_result"), "prescription": _flag(r.get("check_prescription")),
-                    "date": date,
-                    "subjects": [s for s in _list(r.get("check_subjects")) if isinstance(s, dict)],
-                    "purchases": {str(p) for p in _list(r.get("check_purchases"))},
-                    "customer_inns": {str(i) for i in _list(r.get("check_customer_inns"))}}
-    return list(out.values())
+        out[num] = item
+    # конфликт снимается только более высокой редакцией (тогда rank[n] уже другой версии)
+    return [c for n, c in out.items() if (n, rank[n][0]) not in conflict and n not in cancel_results
+            and not (c["check_number"] and c["check_number"] in cancel_checks)]
+
+
+def is_check_row(facts: Dict[str, Any]) -> bool:
+    """Факты XML относятся к результатам проверок или их отменам."""
+    return bool(facts.get("check_number") or facts.get("check_result_number") or facts.get("check_cancel"))
+
+
+def affected_purchases(day_rows: Iterable[Dict[str, Any]], history: Iterable[Dict[str, Any]]) -> List[str]:
+    """Закупки к пересчёту по документам проверок за день — включая выбывшие и снятые отменой (23.12.2026).
+
+    Новая редакция результата могла исключить закупку, а у отмены списка закупок нет вовсе: пересчитать нужно и
+    закупки из всех прежних редакций этого результата (или всех результатов отменённой проверки).
+
+    Args:
+        day_rows: Факты XML проверок за день (с ``id``).
+        history: Строки ``checks_recent.sql`` (все редакции и отмены за период).
+
+    Returns:
+        List[str]: Номера закупок без повторов.
+    """
+    results, checks, out = set(), set(), set()
+    for r in day_rows or []:
+        out |= {str(p) for p in _list(r.get("check_purchases"))}
+        if r.get("check_cancel") == "check" or (r.get("check_number") and not r.get("check_result_number")):
+            checks.add(str(r.get("check_number") or ""))
+        if r.get("check_result_number"):
+            results.add(str(r["check_result_number"]))
+    for h in history or []:
+        if str(h.get("check_result_number") or "") in results or str(h.get("check_number") or "") in checks:
+            out |= {str(p) for p in _list(h.get("check_purchases"))}
+    return sorted(p for p in out if p)
 
 
 def purchases_of(checks: Sequence[Dict[str, Any]]) -> List[str]:

@@ -1166,12 +1166,22 @@ class DailyRun:
         card_ids = sorted({c for c in xml_cards.values() if c is not None})
         # внеплановая проверка охватывает много закупок, а XML привязан к одной: пересчитываются все закупки
         # системы из списка проверки (ai_analysis.facts.check_purchases)
-        day_checks = [{"id": xid, **(ai.get("facts") or {})} for xid, ai in events.items()
-                      if (ai.get("facts") or {}).get("check_number")]
-        if day_checks:
-            from risk_monitoring import control_checks
+        # 23.12.2026: и отмены результата / проверки, и закупки, выбывшие из новой редакции или снятые отменой
+        # (их номера — в прежних редакциях за период CHECK_LOOKBACK_DAYS)
+        from risk_monitoring import control_checks
 
-            nums = control_checks.purchases_of(control_checks.normalize(day_checks))
+        day_checks = [{"id": xid, **(ai.get("facts") or {})} for xid, ai in events.items()
+                      if control_checks.is_check_row(ai.get("facts") or {})]
+        if day_checks:
+            from datetime import date as _date, timedelta as _td
+
+            since = (_date.fromisoformat(str(d)[:10]) - _td(days=int(settings.CHECK_LOOKBACK_DAYS))).isoformat()
+            try:
+                history = await self._query("checks_recent.sql", head=[since])
+            except Exception as e:  # noqa: BLE001 — без истории пересчитываем хотя бы закупки из документов дня
+                logger.warning(f"История проверок не прочитана: {type(e).__name__}: {e}")
+                history = []
+            nums = control_checks.affected_purchases(day_checks, history)
             linked = []
             for i in range(0, len(nums), 500):
                 linked += [int(r["id"]) for r in await self._query("link_by_number.sql", nums=nums[i:i + 500])]

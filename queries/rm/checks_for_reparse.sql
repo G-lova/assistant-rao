@@ -13,6 +13,9 @@ FROM risk_monitoring_eis_xml_sources x
 JOIN risk_monitoring_eis_archives a ON a.id = x.eis_archive_id
 WHERE (x.entry_name LIKE 'checkResult%'
        OR x.entry_name LIKE 'unplannedCheck%'
-       OR x.entry_name LIKE 'eventResult%')
+       OR x.entry_name LIKE 'eventResult%'
+       -- закрытые отмены результата и проверки (23.12.2026)
+       OR x.entry_name LIKE 'closedCheckResultCancel%'
+       OR x.entry_name LIKE 'closedUnplannedCheckCancel%')
   AND COALESCE(x.created_at, x.updated_at) >= ?
 ORDER BY x.id

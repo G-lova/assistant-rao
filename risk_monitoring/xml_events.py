@@ -558,6 +558,7 @@ def extract_facts(tag: str, body: Dict[str, Any]) -> Dict[str, Any]:
     # checkResult — и решение по жалобе (есть блок complaint), и результат внеплановой проверки (base/unplannedCheck)
     if tag == "checkResult" and not isinstance(body.get("complaint"), dict):
         f.update(check_facts(body))
+    f.update(check_cancel_facts(tag, body))
     f["refusal_side"] = refusal_side(tag, body)
     if "omplaint" in tag or tag == "tenderSuspension" or (tag == "checkResult" and isinstance(body.get("complaint"), dict)):
         f.update(complaint_facts(tag, body))
@@ -692,6 +693,38 @@ CHECK_RESULTS = (("no_violations", re.compile(r"NO_VIOLATION|NOT_VIOLATION|WITHO
                  ("violations", re.compile(r"VIOLATION", re.I)))
 
 
+def _common_reg(body: Dict[str, Any]) -> Optional[str]:
+    """``commonInfo/regNumber`` документа (номер результата, отмены или проверки), если похож на номер проверки."""
+    ci = body.get("commonInfo") if isinstance(body.get("commonInfo"), dict) else {}
+    v = str(ci.get("regNumber") or "").strip()
+    return v if v and CHECK_NUMBER_RE.fullmatch(v) else None
+
+
+# Отмены по проверкам (23.12.2026, ТЗ «ЦРК и проверки ЕИС» от 22.12.2026, XSD 16.3):
+# checkResultCancel — commonInfo/regNumber = номер отменяемого РЕЗУЛЬТАТА (остальные результаты проверки в силе);
+# unplannedCheckCancel — commonInfo/regNumber = реестровый номер ПРОВЕРКИ (снимаются начало и все её результаты).
+CHECK_CANCEL_TAGS = {"checkResultCancel": "result", "closedCheckResultCancel": "result",
+                     "unplannedCheckCancel": "check", "closedUnplannedCheckCancel": "check"}
+
+
+def check_cancel_facts(tag: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    """Отмена результата или всей внеплановой проверки.
+
+    Args:
+        tag: Тег документа (:data:`CHECK_CANCEL_TAGS`).
+        body: Нормализованное тело.
+
+    Returns:
+        Dict[str, Any]: ``check_cancel`` (``result`` / ``check``) и ``check_result_number`` (отмена результата) или
+        ``check_number`` (отмена проверки); пусто — тег не отмена или номера нет.
+    """
+    kind = CHECK_CANCEL_TAGS.get(tag)
+    num = _common_reg(body) if kind else None
+    if not num:
+        return {}
+    return {"check_cancel": kind, ("check_result_number" if kind == "result" else "check_number"): num}
+
+
 def check_facts(body: Dict[str, Any]) -> Dict[str, Any]:
     """Результат внеплановой проверки контрольного органа (``checkResult`` без блока ``complaint``, схема 16.3).
 
@@ -734,6 +767,9 @@ def check_facts(body: Dict[str, Any]) -> Dict[str, Any]:
                 if parts and parts["customer_inn"] not in inns:
                     inns.append(parts["customer_inn"])
     f = {"check_number": _first(uc, ["regNumber"], pred=lambda v: CHECK_NUMBER_RE.fullmatch(v)),
+         # номер самого результата (commonInfo/regNumber, 23.12.2026): у одной проверки бывает несколько
+         # результатов — ключ результата, по нему же checkResultCancel снимает именно его
+         "check_result_number": _common_reg(body),
          "check_version": ver,
          "check_result_code": code,
          "check_result": next((k for k, rx in CHECK_RESULTS if rx.search(str(code or ""))), None),
