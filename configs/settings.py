@@ -990,3 +990,6 @@ ARBITRAJ_SUBJECT_MAX = 300      # символов предмета спора �
 # GET /api/risk-monitoring/eis/files/{id} и /eis/archives/{id} с Bearer-токеном SYSTEM_BEARER_KEY вместо /storage/<путь>.
 # Окружения, где API выложено: ("stage",), затем ("stage", "prod"). Пусто — прежние адреса /storage/
 RM_EIS_FILES_API_ENVS: tuple = ("stage", "prod")
+
+# Пересборка фактов XML без модели (POST /xml/reparse-facts, /checks/reparse): XML одновременно (23.12.2026)
+RM_REPARSE_CONCURRENCY = 8
