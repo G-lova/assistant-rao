@@ -10,10 +10,12 @@ SELECT
     JSON_UNQUOTE(JSON_EXTRACT(x.ai_analysis, '$.facts.check_number')) AS check_number,
     JSON_UNQUOTE(JSON_EXTRACT(x.ai_analysis, '$.facts.check_result_number')) AS check_result_number,
     JSON_UNQUOTE(JSON_EXTRACT(x.ai_analysis, '$.facts.check_cancel')) AS check_cancel,
+    JSON_UNQUOTE(JSON_EXTRACT(x.ai_analysis, '$.facts.check_type')) AS check_type,
     JSON_UNQUOTE(JSON_EXTRACT(x.ai_analysis, '$.facts.check_version')) AS check_version,
     JSON_UNQUOTE(JSON_EXTRACT(x.ai_analysis, '$.facts.check_result')) AS check_result,
     JSON_UNQUOTE(JSON_EXTRACT(x.ai_analysis, '$.facts.check_prescription')) AS check_prescription,
     JSON_UNQUOTE(JSON_EXTRACT(x.ai_analysis, '$.facts.check_decision_date')) AS check_decision_date,
+    JSON_UNQUOTE(JSON_EXTRACT(x.ai_analysis, '$.facts.check_prescription_date')) AS check_prescription_date,
     JSON_EXTRACT(x.ai_analysis, '$.facts.check_subjects') AS check_subjects,
     JSON_EXTRACT(x.ai_analysis, '$.facts.check_purchases') AS check_purchases,
     JSON_EXTRACT(x.ai_analysis, '$.facts.check_customer_inns') AS check_customer_inns

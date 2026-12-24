@@ -221,5 +221,9 @@ def inputs_on(item: Dict[str, Any], on: date, checks: Sequence[Dict[str, Any]] =
     if rules_dropped:
         removed = removed + [f"rules:{k}" for k in rules_dropped]
     return {"card": card, "files": files, "xmls": kept, "values": values,
-            "checks": [c for c in checks if (_day(c.get("date")) or date.max) <= on],
+            # надбавка за предписание — с даты предписания, если она позже решения (24.12.2026: акт 09.11,
+            # actPrescription 14.12 — до 14.12 предписания ещё не было)
+            "checks": [dict(c, prescription=False) if c.get("prescription") and c.get("prescription_date")
+                       and (_day(c.get("prescription_date")) or date.min) > on else c
+                       for c in checks if (_day(c.get("date")) or date.max) <= on],
             "removed": removed, "approximations": approx}

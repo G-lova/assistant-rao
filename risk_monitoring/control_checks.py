@@ -50,6 +50,7 @@ def normalize(rows: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     - редакция — наибольшая ``check_version`` заменяет весь список закупок результата, при равной — поздняя дата;
       одинаковый XML из разных архивов не умножает результат;
     - две разные редакции с одним номером версии — конфликт, результат не учитывается до однозначной редакции;
+    - плановые результаты (``check_type = planned``, ``base/plannedCheck``) не учитываются;
     - ``checkResultCancel`` снимает результат по его номеру, ``unplannedCheckCancel`` — все результаты проверки
       (в любом порядке поступления: отмена применяется после отбора редакций).
     """
@@ -66,6 +67,8 @@ def normalize(rows: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
         if kind == "check" and r.get("check_number"):
             cancel_checks.add(str(r["check_number"]))
             continue
+        if r.get("check_type") == "planned":
+            continue  # плановые результаты в баллах не участвуют (M1; сверка с РАО 24.12.2026)
         check = str(r.get("check_number") or "") or None
         num = str(r.get("check_result_number") or "") or check
         if not num:
@@ -77,6 +80,7 @@ def normalize(rows: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
             ver = -1
         item = {"xml_id": r.get("id") or r.get("xml_id"), "number": num, "check_number": check,
                 "result": r.get("check_result"), "prescription": _flag(r.get("check_prescription")),
+                "prescription_date": str(r.get("check_prescription_date") or "")[:10] or None,
                 "date": date,
                 "subjects": [s for s in _list(r.get("check_subjects")) if isinstance(s, dict)],
                 "purchases": {str(p) for p in _list(r.get("check_purchases"))},

@@ -225,3 +225,68 @@ class AffectedPurchasesTest(unittest.TestCase):
         whole = _row(4, _xml("unplannedCheckCancel", C))
         self.assertEqual(cc.affected_purchases([whole], [v2]), ["0111200000126000002"])
         self.assertTrue(cc.is_check_row(cancel) and cc.is_check_row(whole) and not cc.is_check_row({"x": 1}))
+
+
+class ReconciliationExamplesTest(unittest.TestCase):
+    """Примеры сверки РАО от 24.12.2026 (сокращённые XML по описанию оригиналов на stage)."""
+
+    @staticmethod
+    def _f(inner, tag="checkResult", common="<commonInfo><regNumber>{}</regNumber><versionNumber>1</versionNumber></commonInfo>", num=""):
+        xml = (f'<ns3:export xmlns:ns3="http://zakupki.gov.ru/oos/export/1"><ns3:{tag}>'
+               f'{common.format(num) if common else ""}{inner}</ns3:{tag}></ns3:export>').encode()
+        tag, _, body = xe.parse_xml(xml)
+        return xe.extract_facts(tag, body)
+
+    def test_183433_letters_in_numbers(self):
+        f = self._f("<base><unplannedCheck><regNumber>2026113ИЧ6Ц9000007</regNumber><orders><purchase>"
+                    "<purchaseNumber>0124600008526000006</purchaseNumber></purchase></orders>"
+                    "<checkResult>VIOLATIONS</checkResult></unplannedCheck></base>", num="2026113ИЧ6Ц9000008")
+        self.assertEqual((f["check_number"], f["check_result_number"]), ("2026113ИЧ6Ц9000007", "2026113ИЧ6Ц9000008"))
+
+    def test_179680_act_prescription(self):
+        f = self._f("<base><unplannedCheck><regNumber>202600100000000001</regNumber>"
+                    "<checkResult>VIOLATIONS</checkResult><act><actDate>2026-11-09</actDate>"
+                    "<actPrescription><prescriptionNumber>1</prescriptionNumber><prescriptionDate>2026-12-14"
+                    "</prescriptionDate></actPrescription></act></unplannedCheck></base>", num="202600100000000002")
+        self.assertTrue(f["check_prescription"])
+        self.assertEqual((f["check_prescription_date"], f["check_decision_date"]), ("2026-12-14", "2026-11-09"))
+
+    def test_179527_unplanned_by_complaint(self):
+        f = self._f("<base><unplannedCheckComplaint><regNumber>202600146382003707</regNumber>"
+                    "<unplannedCheckRegNumber>202600146382003751</unplannedCheckRegNumber>"
+                    "<checkResult>VIOLATIONS</checkResult><prescription><prescriptionDate>2026-12-09</prescriptionDate>"
+                    "</prescription></unplannedCheckComplaint></base>"
+                    "<checkedObject><purchase><purchaseNumber>0111200000126000009</purchaseNumber></purchase></checkedObject>",
+                    num="202600146382003877")
+        self.assertEqual((f["check_type"], f["check_number"], f["check_result_number"], f["check_complaint_number"]),
+                         ("unplanned_complaint", "202600146382003751", "202600146382003877", "202600146382003707"))
+        self.assertTrue(f["check_prescription"])
+        self.assertEqual(f["check_purchases"], ["0111200000126000009"])
+
+    def test_179355_planned_not_scored(self):
+        f = self._f("<base><plannedCheck><checkNumber>2026343ИJ9Н70000010006</checkNumber>"
+                    "<checkResult>VIOLATIONS</checkResult><purchaseNumber>0141300034424000038</purchaseNumber>"
+                    "</plannedCheck></base>", num="2026343ИJ9Н7000007")
+        self.assertEqual((f["check_type"], f["check_number"], f["check_result_number"]),
+                         ("planned", "2026343ИJ9Н70000010006", "2026343ИJ9Н7000007"))
+        self.assertEqual(cc.normalize([{"id": 1, **f}]), [])
+
+    def test_180000_cancel_number_in_root(self):
+        f = self._f("<regNumber>2026943D0688000030</regNumber>", tag="unplannedCheckCancel", common="")
+        self.assertEqual((f["check_cancel"], f["check_number"]), ("check", "2026943D0688000030"))
+
+
+class PrescriptionDateAsOfTest(unittest.TestCase):
+    """Надбавка за предписание в истории — с даты предписания (24.12.2026, пример 179680)."""
+
+    def test_bonus_from_prescription_date(self):
+        from datetime import date
+
+        from risk_monitoring import as_of
+
+        c = {"number": "1", "date": "2026-11-09", "prescription": True, "prescription_date": "2026-12-14",
+             "purchases": {"1"}, "result": "violations", "subjects": [], "customer_inns": set()}
+        item = {"card": {}, "files": [], "xmls": []}
+        before = as_of.inputs_on(item, date(2026, 12, 1), [c])["checks"]
+        after = as_of.inputs_on(item, date(2026, 12, 15), [c])["checks"]
+        self.assertEqual((before[0]["prescription"], after[0]["prescription"]), (False, True))
