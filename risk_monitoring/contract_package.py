@@ -502,6 +502,11 @@ def file_risks(files: Sequence[Dict[str, Any]], statuses: Dict[Tuple[int, str], 
             st = statuses.get((int(f["id"]), code))
             if not code or st in IGNORED_RISK_STATUSES:
                 continue
+            # CTR-017 (просрочка) ставит только правило по дате подписания документа о приёмке; риск модели по тексту
+            # файла не учитывается, в том числе сохранённый ранее (25.12.2026)
+            if code == "CTR-017" and st != CONFIRMED_STATUS:
+                _not_counted(dropped, {"rule_id": code, "evidence": [{"src": f"file:{f['id']}"}]}, "rule_only_code")
+                continue
             if skip_by_name and st != CONFIRMED_STATUS:
                 _not_counted(dropped, {"rule_id": code, "evidence": [{"src": f"file:{f['id']}"}]},
                              "execution_document" if execution else "service_document")
@@ -688,13 +693,47 @@ def acceptance_from_xml(xmls: Sequence[Dict[str, Any]], on: Optional[date] = Non
     return {"date": best[0].isoformat(), "source": best[1] or "deliveryAcceptDate", "xml_id": best[2]}
 
 
+# Коды, которые в закупку попадают только от правил сервиса: найденные одной моделью (по файлам, событиям, сравнению
+# редакций) отбрасываются на итоговой сборке, какой бы ни был источник (25.12.2026: CTR-017 модели на stage —
+# поздняя публикация, возврат этапа, расхождение дат — не просрочка; правило — по документу о приёмке)
+MODEL_FORBIDDEN = {"CTR-017"}
+
+
+def drop_model_only(risks: List[Dict[str, Any]], confirmed: Iterable[str], dropped: Optional[List] = None) -> List[Dict[str, Any]]:
+    """Убирает риски :data:`MODEL_FORBIDDEN`, у которых все источники — модель и аналитик их не подтвердил.
+
+    Args:
+        risks: Риски после ``passport.merge_risks``.
+        confirmed: Коды, подтверждённые аналитиком.
+        dropped: Куда записать неучтённые (для ``not_counted``).
+
+    Returns:
+        List[Dict[str, Any]]: Оставшиеся риски.
+    """
+    conf, out = set(confirmed or ()), []
+    for r in risks:
+        srcs = set(r.get("sources") or ([r["source"]] if r.get("source") else []))
+        if r.get("rule_id") in MODEL_FORBIDDEN and r["rule_id"] not in conf and srcs and srcs <= AI_SOURCES:
+            _not_counted(dropped, r, "rule_only_code")
+            continue
+        out.append(r)
+    return out
+
+
 def event_risks(xmls: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Риски событий по последним версиям документов ЕИС (``source = ai_event`` / ``rule``)."""
     out = []
+    from risk_monitoring.xml_events import RULE_ONLY_CODES
+
     for x in latest_xml(xmls):
         for r in as_json(x.get("risks")) or []:
             if r.get("rule_id"):
                 src = (r.get("sources") or ["ai_event"])[0]
+                # риск модели с кодом, который ставят только правила (CTR-017 и др.), сохранённый до запрета,
+                # в закупку не идёт (25.12.2026)
+                if (r.get("source") or src) == "ai_event" and "rule" not in (r.get("sources") or []) \
+                        and r["rule_id"] in RULE_ONLY_CODES:
+                    continue
                 out.append(dict(_ev_src(r, f"xml:{x['id']}"), source=src))
     return out
 
@@ -1450,6 +1489,7 @@ def build_contract_analysis(*, card: Dict[str, Any], files: Sequence[Dict[str, A
         consistency_risks(cons), completeness_risks(comp, settings.COMPLETENESS_RISK),
         clause_risks(clause, p, settings), fz=fz)
     risks = drop_same_quote(risks, confirmed, dropped)
+    risks = drop_model_only(risks, confirmed, dropped)
     prof = profile(risks, previous_score, confirmed, settings.CONFIRMED_WEIGHT, tuple(settings.SCORE_ZONES),
                    settings.SCORE_DECAY, settings.AI_UNCONFIRMED_WEIGHT)
     forms = print_forms_by_xml(files)

@@ -558,6 +558,7 @@ def extract_facts(tag: str, body: Dict[str, Any]) -> Dict[str, Any]:
     # checkResult — и решение по жалобе (есть блок complaint), и результат внеплановой проверки (base/unplannedCheck)
     if tag == "checkResult" and not isinstance(body.get("complaint"), dict):
         f.update(check_facts(body))
+    f.update(check_cancel_facts(tag, body))
     f["refusal_side"] = refusal_side(tag, body)
     if "omplaint" in tag or tag == "tenderSuspension" or (tag == "checkResult" and isinstance(body.get("complaint"), dict)):
         f.update(complaint_facts(tag, body))
@@ -685,11 +686,69 @@ COMPLAINT_NUMBER_RE = re.compile(r"\d{18}|\d{2}\.\d{2}\.\d{4}\.\d+")
 # региональных органов (2026452А3086001084), либо «слэш»-формат приказа/проверки (ЕИ/50335/22, 26/44/104/621).
 # Шире COMPLAINT_NUMBER_RE: москомконтроль и отмены проверок используют номера не из 18 цифр, и без этого
 # такие проверки выпадали из checks_recent.sql и ежедневного прогона (check_number IS NULL).
-CHECK_NUMBER_RE = re.compile(r"\d{10,}|\d{4,}[А-Яа-яA-Za-z]\d{4,}|[0-9A-Za-zА-Яа-я]+(?:[/-][0-9A-Za-zА-Яа-я]+)+")
+# 24.12.2026 (сверка с РАО): у региональных органов в номере несколько букв, кириллица и латиница вперемешку —
+# 2026113ИЧ6Ц9000008, 2026343ИJ9Н7000007: буквенно-цифровой номер от 4 цифр в начале и в конце
+CHECK_NUMBER_RE = re.compile(r"\d{10,}|\d{4,}[0-9А-Яа-яЁёA-Za-z]*[А-Яа-яЁёA-Za-z][0-9А-Яа-яЁёA-Za-z]*\d{4,}"
+                             r"|[0-9A-Za-zА-Яа-я]+(?:[/-][0-9A-Za-zА-Яа-я]+)+")
 
 
 CHECK_RESULTS = (("no_violations", re.compile(r"NO_VIOLATION|NOT_VIOLATION|WITHOUT", re.I)),
                  ("violations", re.compile(r"VIOLATION", re.I)))
+
+
+def _common_reg(body: Dict[str, Any]) -> Optional[str]:
+    """``commonInfo/regNumber`` документа (номер результата, отмены или проверки), если похож на номер проверки."""
+    ci = body.get("commonInfo") if isinstance(body.get("commonInfo"), dict) else {}
+    # у unplannedCheckCancel номер — в корневом regNumber, без commonInfo (сверка с РАО 24.12.2026, XML 180000)
+    for v in (ci.get("regNumber"), body.get("regNumber")):
+        v = str(v or "").strip()
+        if v and CHECK_NUMBER_RE.fullmatch(v):
+            return v
+    return None
+
+
+def _check_num(v: Any) -> Optional[str]:
+    """Строка номера проверки, если похожа на номер."""
+    v = str(v or "").strip()
+    return v if v and CHECK_NUMBER_RE.fullmatch(v) else None
+
+
+# предписание в результате: в решении, в акте или отдельным блоком (проверка по жалобе) — 24.12.2026
+PRESCRIPTION_KEYS = ("decisionPrescription", "actPrescription", "prescription")
+
+
+def _prescription(node: Any) -> Tuple[bool, Optional[str]]:
+    """Есть ли предписание и его дата (первая найденная)."""
+    for _, k, v in walk(node):
+        if k in PRESCRIPTION_KEYS and v not in (None, "", {}, []) and str(v).lower() not in ("false", "0"):
+            date = _first(v, ["prescriptionDate", "date", "docDate"]) if isinstance(v, (dict, list)) else None
+            return True, (str(date)[:10] if date else None)
+    return False, None
+
+
+# Отмены по проверкам (23.12.2026, ТЗ «ЦРК и проверки ЕИС» от 22.12.2026, XSD 16.3):
+# checkResultCancel — commonInfo/regNumber = номер отменяемого РЕЗУЛЬТАТА (остальные результаты проверки в силе);
+# unplannedCheckCancel — commonInfo/regNumber = реестровый номер ПРОВЕРКИ (снимаются начало и все её результаты).
+CHECK_CANCEL_TAGS = {"checkResultCancel": "result", "closedCheckResultCancel": "result",
+                     "unplannedCheckCancel": "check", "closedUnplannedCheckCancel": "check"}
+
+
+def check_cancel_facts(tag: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    """Отмена результата или всей внеплановой проверки.
+
+    Args:
+        tag: Тег документа (:data:`CHECK_CANCEL_TAGS`).
+        body: Нормализованное тело.
+
+    Returns:
+        Dict[str, Any]: ``check_cancel`` (``result`` / ``check``) и ``check_result_number`` (отмена результата) или
+        ``check_number`` (отмена проверки); пусто — тег не отмена или номера нет.
+    """
+    kind = CHECK_CANCEL_TAGS.get(tag)
+    num = _common_reg(body) if kind else None
+    if not num:
+        return {}
+    return {"check_cancel": kind, ("check_result_number" if kind == "result" else "check_number"): num}
 
 
 def check_facts(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -709,8 +768,21 @@ def check_facts(body: Dict[str, Any]) -> Dict[str, Any]:
         (``role``, ``inn``, ``kpp``, ``name``), ``check_purchases`` (номера), ``check_customer_inns`` (ИНН заказчиков
         из ИКЗ).
     """
-    uc = next((v for p, k, v in walk(body) if k == "unplannedCheck" and isinstance(v, dict)), None) or body
-    code = _first(uc, ["checkResult"])
+    # три формы основания (сверка с РАО 24.12.2026): base/unplannedCheck — обычная внеплановая (номер проверки —
+    # её regNumber); base/unplannedCheckComplaint — внеплановая по жалобе (номер проверки — unplannedCheckRegNumber,
+    # regNumber внутри — номер жалобы; закупки — в checkedObject); base/plannedCheck — плановая (checkNumber,
+    # checkSubject), риска закупке не даёт, владелец — заказчик (M1)
+    base = body.get("base") if isinstance(body.get("base"), dict) else {}
+    form, uc = "unplanned", None
+    for key, kind in (("unplannedCheck", "unplanned"), ("unplannedCheckComplaint", "unplanned_complaint"),
+                      ("plannedCheck", "planned")):
+        node = base.get(key) if isinstance(base.get(key), dict) else \
+            next((v for p, k, v in walk(body) if k == key and isinstance(v, dict)), None)
+        if node is not None:
+            form, uc = kind, node
+            break
+    uc = uc if uc is not None else body
+    code = _first(uc, ["checkResult"]) or _first(body, ["checkResult"], pred=lambda v: "VIOLATION" in v.upper())
     # версия редакции результата (commonInfo/versionNumber): по ней выбираем актуальную запись при дедупликации
     ver = (body.get("commonInfo") or {}).get("versionNumber") if isinstance(body.get("commonInfo"), dict) else None
     try:
@@ -718,12 +790,14 @@ def check_facts(body: Dict[str, Any]) -> Dict[str, Any]:
     except (TypeError, ValueError):
         ver = None
     subjects = []
-    for p, k, v in walk(uc.get("checkSubjects") or {}):
+    for p, k, v in walk(uc.get("checkSubjects") or uc.get("checkSubject") or {}):
         if isinstance(v, dict) and (v.get("INN") or v.get("inn")):
             subjects.append({"role": re.sub(r"New$", "", k), "inn": str(v.get("INN") or v.get("inn")),
                              "kpp": v.get("KPP") or v.get("kpp"), "name": v.get("shortName") or v.get("fullName")})
     purchases, inns = [], []
-    for p, k, v in walk(uc):
+    # у проверки по жалобе закупки — в checkedObject вне основания: смотрим всё тело
+    scope = body if form == "unplanned_complaint" else uc
+    for p, k, v in walk(scope):
         if k == "purchaseNumber" and re.fullmatch(r"\d{11,19}", str(v or "")) and str(v) not in purchases:
             purchases.append(str(v))
         if k == "purchaseCode":
@@ -733,14 +807,31 @@ def check_facts(body: Dict[str, Any]) -> Dict[str, Any]:
                 parts = parse_ikz(code_val)
                 if parts and parts["customer_inn"] not in inns:
                     inns.append(parts["customer_inn"])
-    f = {"check_number": _first(uc, ["regNumber"], pred=lambda v: CHECK_NUMBER_RE.fullmatch(v)),
+    if form == "unplanned_complaint":
+        check_no = _check_num(uc.get("unplannedCheckRegNumber")) or _first(uc, ["unplannedCheckRegNumber"])
+        complaint_no = _check_num(uc.get("regNumber"))
+    elif form == "planned":
+        check_no, complaint_no = _check_num(uc.get("checkNumber")) or _first(uc, ["checkNumber"]), None
+    else:
+        check_no, complaint_no = _first(uc, ["regNumber"], pred=lambda v: CHECK_NUMBER_RE.fullmatch(v)), None
+    has_presc, presc_date = _prescription(body)
+    f = {"check_number": check_no,
+         # номер самого результата (commonInfo/regNumber, 23.12.2026): у одной проверки бывает несколько
+         # результатов — ключ результата, по нему же checkResultCancel снимает именно его
+         "check_result_number": _common_reg(body),
+         "check_type": form,
+         "check_complaint_number": complaint_no,
          "check_version": ver,
          "check_result_code": code,
          "check_result": next((k for k, rx in CHECK_RESULTS if rx.search(str(code or ""))), None),
-         "check_prescription": bool(next((v for p, k, v in walk(uc) if k == "decisionPrescription" and v), None)),
+         # предписание — decisionPrescription, actPrescription или prescription (24.12.2026: раньше только первое)
+         "check_prescription": has_presc,
+         "check_prescription_date": presc_date,
          # дата решения, а при его отсутствии — дата акта (у региональных органов вместо decision — act)
          "check_decision_date": (_first(uc, ["decisionDate"], path_re=r"decision")
-                                 or _first(uc, ["actDate"], path_re=r"act")),
+                                 or _first(uc, ["actDate"], path_re=r"act")
+                                 or _first(body, ["decisionDate"], path_re=r"decision")
+                                 or _first(body, ["actDate"], path_re=r"act")),
          "check_inspection_type": _first(uc, ["inspectionType"]),
          "check_subjects": subjects, "check_purchases": purchases, "check_customer_inns": inns}
     return {k: v for k, v in f.items() if v not in (None, "", [])}
@@ -1254,7 +1345,10 @@ def build_llm_payload(event: Dict[str, Any], facts: Dict[str, Any], changes: Seq
 
 # Риски, которые выставляют только правила кода по типу события (отмена, нет заявок, жалоба …): модель
 # называла «отменой» любое изменение извещения (XML 3209, 15.10.2026)
-RULE_ONLY_CODES = {"PROC-001", "PROC-002", "PROC-005", "PROC-008", "PROC-009", "CTR-019", "CTR-020"}
+# CTR-017 (25.12.2026): просрочку исполнения считает только purchase_profiles.execution_profile по дате подписания
+# документа о приёмке; модель выдавала за просрочку позднюю публикацию сведений, возврат этапа на исполнение и
+# расхождение дат в метаданных (stage: карточки 1721, 1817, 1846)
+RULE_ONLY_CODES = {"PROC-001", "PROC-002", "PROC-005", "PROC-008", "PROC-009", "CTR-017", "CTR-019", "CTR-020"}
 
 
 def event_allows(code: str, event: Optional[Dict[str, Any]]) -> bool:
