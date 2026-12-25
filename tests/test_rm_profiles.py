@@ -150,3 +150,15 @@ class Ctr017RuleOnlyTest(unittest.TestCase):
         with mock.patch.object(cp, "latest_xml", lambda xs: xs):
             codes = [r["rule_id"] for r in cp.event_risks([xml])]
         self.assertEqual(codes, ["CTR-019", "CTR-002"])
+
+
+class DropModelOnlyTest(unittest.TestCase):
+    """Итоговая сборка: CTR-017 только от модели — не учитывается; с правилом или подтверждённый — остаётся."""
+
+    def test_drop(self):
+        from risk_monitoring import contract_package as cp
+
+        risks = [{"rule_id": "CTR-017", "sources": ["ai_file"]}, {"rule_id": "CTR-017", "sources": ["rule", "ai_event"]},
+                 {"rule_id": "CTR-002", "sources": ["ai_file"]}]
+        self.assertEqual([r["sources"] for r in cp.drop_model_only(risks, [])], [["rule", "ai_event"], ["ai_file"]])
+        self.assertEqual(len(cp.drop_model_only(risks[:1], ["CTR-017"])), 1)
