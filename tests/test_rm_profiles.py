@@ -1,5 +1,6 @@
 """Профили закупки: исполнение контракта и сравнение с похожими закупками (``risk_monitoring.purchase_profiles``)."""
 import unittest
+from unittest import mock
 from datetime import date
 
 from configs import settings
@@ -134,3 +135,18 @@ class SummaryExecutionTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Ctr017RuleOnlyTest(unittest.TestCase):
+    """CTR-017 модели (не по документу о приёмке) в закупку не идёт; правила событий — остаются (25.12.2026)."""
+
+    def test_event_risks(self):
+        from risk_monitoring import contract_package as cp
+
+        xml = {"id": 1, "entry_name": "contractProcedure_1.xml", "eis_version": 1,
+               "risks": [{"rule_id": "CTR-017", "title": "x", "level": 0.3, "source": "ai_event"},
+                         {"rule_id": "CTR-019", "title": "неустойка", "level": 0.5, "source": "rule"},
+                         {"rule_id": "CTR-002", "title": "y", "level": 0.4, "source": "ai_event"}]}
+        with mock.patch.object(cp, "latest_xml", lambda xs: xs):
+            codes = [r["rule_id"] for r in cp.event_risks([xml])]
+        self.assertEqual(codes, ["CTR-019", "CTR-002"])

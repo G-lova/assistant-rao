@@ -502,6 +502,11 @@ def file_risks(files: Sequence[Dict[str, Any]], statuses: Dict[Tuple[int, str], 
             st = statuses.get((int(f["id"]), code))
             if not code or st in IGNORED_RISK_STATUSES:
                 continue
+            # CTR-017 (просрочка) ставит только правило по дате подписания документа о приёмке; риск модели по тексту
+            # файла не учитывается, в том числе сохранённый ранее (25.12.2026)
+            if code == "CTR-017" and st != CONFIRMED_STATUS:
+                _not_counted(dropped, {"rule_id": code, "evidence": [{"src": f"file:{f['id']}"}]}, "rule_only_code")
+                continue
             if skip_by_name and st != CONFIRMED_STATUS:
                 _not_counted(dropped, {"rule_id": code, "evidence": [{"src": f"file:{f['id']}"}]},
                              "execution_document" if execution else "service_document")
@@ -691,10 +696,17 @@ def acceptance_from_xml(xmls: Sequence[Dict[str, Any]], on: Optional[date] = Non
 def event_risks(xmls: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Риски событий по последним версиям документов ЕИС (``source = ai_event`` / ``rule``)."""
     out = []
+    from risk_monitoring.xml_events import RULE_ONLY_CODES
+
     for x in latest_xml(xmls):
         for r in as_json(x.get("risks")) or []:
             if r.get("rule_id"):
                 src = (r.get("sources") or ["ai_event"])[0]
+                # риск модели с кодом, который ставят только правила (CTR-017 и др.), сохранённый до запрета,
+                # в закупку не идёт (25.12.2026)
+                if (r.get("source") or src) == "ai_event" and "rule" not in (r.get("sources") or []) \
+                        and r["rule_id"] in RULE_ONLY_CODES:
+                    continue
                 out.append(dict(_ev_src(r, f"xml:{x['id']}"), source=src))
     return out
 

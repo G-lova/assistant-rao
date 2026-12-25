@@ -1345,7 +1345,10 @@ def build_llm_payload(event: Dict[str, Any], facts: Dict[str, Any], changes: Seq
 
 # Риски, которые выставляют только правила кода по типу события (отмена, нет заявок, жалоба …): модель
 # называла «отменой» любое изменение извещения (XML 3209, 15.10.2026)
-RULE_ONLY_CODES = {"PROC-001", "PROC-002", "PROC-005", "PROC-008", "PROC-009", "CTR-019", "CTR-020"}
+# CTR-017 (25.12.2026): просрочку исполнения считает только purchase_profiles.execution_profile по дате подписания
+# документа о приёмке; модель выдавала за просрочку позднюю публикацию сведений, возврат этапа на исполнение и
+# расхождение дат в метаданных (stage: карточки 1721, 1817, 1846)
+RULE_ONLY_CODES = {"PROC-001", "PROC-002", "PROC-005", "PROC-008", "PROC-009", "CTR-017", "CTR-019", "CTR-020"}
 
 
 def event_allows(code: str, event: Optional[Dict[str, Any]]) -> bool:
