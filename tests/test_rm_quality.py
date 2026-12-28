@@ -1421,3 +1421,14 @@ class FencedJsonTest(unittest.TestCase):
         raw = re.sub(r"(?s)^<think>.*?</think>\s*", "", raw)
         raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw).strip()
         self.assertEqual(raw, '{"a": 1}')
+
+
+class PassportStructureListTest(unittest.TestCase):
+    """structure списком в профиле документа не роняет паспорт (28.12.2026, файл 1120067 на проде)."""
+
+    def test_list(self):
+        from risk_monitoring import passport
+
+        out = passport.passport_block({"structure": ["1. Предмет", "2. Цена"]}, {}, {}, None)
+        self.assertEqual(out["structure"]["sections"], ["1. Предмет", "2. Цена"])
+        self.assertEqual(passport.passport_block({"structure": "текст"}, {}, {}, None)["structure"], {"main_sections": []})
