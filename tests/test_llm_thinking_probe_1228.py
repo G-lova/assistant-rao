@@ -99,3 +99,23 @@ class ReasoningLevelTest(unittest.TestCase):
         with mock.patch.object(lr, "STREAM", False):
             asyncio.run(lr.call_llm(client, model="m", messages=[{"role": "user", "content": "x"}]))
         self.assertEqual(sent[0]["extra_body"]["reasoning_effort"], "high")
+
+
+class ThinkingCutTest(unittest.TestCase):
+    """Рассуждение исчерпало лимит: смысловая задача — повтор без рассуждения, массовая — с бо́льшим лимитом."""
+
+    def setUp(self):
+        lr._THINKING_REJECTED.clear()
+
+    def test_semantic_retries_without_reasoning(self):
+        kw = {"max_tokens": 3000, "_reasoning": "low"}
+        self.assertTrue(lr._boost_after_thinking(kw, "k"))
+        self.assertEqual((kw["_reasoning"], kw["max_tokens"]), ("none", 3000))
+        self.assertEqual(lr._sdk(dict(kw, messages=[]), "k")["extra_body"]["reasoning_effort"], "none")
+        self.assertTrue(lr._boost_after_thinking(kw, "k"))   # и без рассуждения пусто — больший лимит
+        self.assertGreater(kw["max_tokens"], 3000)
+
+    def test_mass_task_boosts(self):
+        kw = {"max_tokens": 3000}
+        self.assertTrue(lr._boost_after_thinking(kw, "k"))
+        self.assertGreater(kw["max_tokens"], 3000)

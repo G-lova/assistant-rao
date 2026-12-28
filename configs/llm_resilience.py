@@ -338,6 +338,17 @@ def _thinking_probe_done(key: str, ok: bool) -> None:
 def _boost_after_thinking(kwargs: Dict[str, Any], key: str) -> bool:
     """Пустой ответ из-за рассуждения (``finish_reason = length``): один повтор с бо́льшим лимитом ответа
     (``LLM_THINKING_RETRY_MAX_TOKENS``). Возвращает ``True``, если лимит увеличен."""
+    # 28.12.2026 (qwen4): смысловая задача с уровнем рассуждения израсходовала лимит — повтор без рассуждения
+    # (reasoning_effort = none), а не с тройным лимитом: на документах модель рассуждала и 9000 токенов (30 тыс.
+    # символов) и всё равно отвечала пусто
+    level = str(kwargs.get("_reasoning") or _setting("LLM_REASONING_DEFAULT", "none") or "none")
+    if (level != "none" and _setting("LLM_REASONING_PARAM", "reasoning_effort") == "reasoning_effort"
+            and key not in _THINKING_REJECTED and not kwargs.get("_unthinked")):
+        kwargs["_reasoning"] = "none"
+        kwargs["_unthinked"] = True
+        logger.warning(f"LLM {key}: рассуждение ({level}) исчерпало лимит {kwargs.get('max_tokens')}; повтор без "
+                       f"рассуждения")
+        return True
     cap = int(_setting("LLM_THINKING_RETRY_MAX_TOKENS", 12000) or 0)
     cur = int(kwargs.get("max_tokens") or 0)
     if kwargs.get("_boosted") or not cap or cur >= cap:
@@ -748,7 +759,7 @@ async def call_llm(client: Any, retries: int = len(RETRY_DELAYS) + 1, **kwargs: 
             _breaker_record(bkey, True)
             if not sent_param:
                 _thinking_probe_done(bkey, True)
-            if getattr(text, "thinking_cut", False) and _boost_after_thinking(kwargs, key):
+            if getattr(text, "thinking_cut", False) and _boost_after_thinking(kwargs, bkey):
                 extra += 1
                 continue
             if getattr(text, "loop_cut", False) and not kwargs.get("_penalized"):
@@ -837,7 +848,7 @@ class _Completions:
                 choice = (getattr(resp, "choices", None) or [None])[0]
                 text = _log_empty(kwargs, getattr(getattr(choice, "message", None), "content", None) or "", choice) \
                     if choice is not None else "-"
-                if getattr(text, "thinking_cut", False) and _boost_after_thinking(kwargs, key):
+                if getattr(text, "thinking_cut", False) and _boost_after_thinking(kwargs, bkey):
                     extra += 1
                     continue
                 if getattr(resp, "loop_cut", False) and not kwargs.get("_penalized"):
