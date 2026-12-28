@@ -393,6 +393,17 @@ def _server_key(client: Any) -> str:
     return str(getattr(client, "base_url", "") or id(client))
 
 
+def _model_key(key: str, kwargs: Dict[str, Any]) -> str:
+    """Ключ предохранителя: сервер + модель (28.12.2026).
+
+    llmhub отдаёт несколько моделей с одного адреса. Предохранитель по одному адресу ставил на паузу все модели, когда
+    503 отдавала одна (prod_multimodal_llm отвечала, а очередь стояла по 300 с), и в журнале не было видно, какая
+    модель недоступна. Лимит одновременных запросов (:func:`_gate`) остаётся общим на сервер.
+    """
+    model = kwargs.get("model")
+    return f"{key} [{model}]" if model else key
+
+
 def _gate(key: str) -> asyncio.Semaphore:
     """Семафор одновременных запросов к серверу в текущем цикле событий (Celery запускает новый цикл на задачу)."""
     per_loop = _gates.setdefault(asyncio.get_running_loop(), {})
@@ -661,6 +672,7 @@ async def call_llm(client: Any, retries: int = len(RETRY_DELAYS) + 1, **kwargs: 
     client = getattr(client, "raw_client", client)   # ResilientClient: без вложенных повторов
     kwargs = dict(kwargs)
     key = _server_key(client)
+    bkey = _model_key(key, kwargs)   # предохранитель и журнал — по модели
     stream = bool(STREAM)
     last: Optional[BaseException] = None
     retries = max(1, retries)
@@ -668,12 +680,12 @@ async def call_llm(client: Any, retries: int = len(RETRY_DELAYS) + 1, **kwargs: 
     for attempt in range(retries + 5):
         if attempt - extra >= retries:
             break
-        await _breaker_wait(key)
+        await _breaker_wait(bkey)
         _count("requests")
         try:
             async with _gated(key):
                 text = await _bounded(_create(client, stream, _sdk(kwargs, key)), key)
-            _breaker_record(key, True)
+            _breaker_record(bkey, True)
             if getattr(text, "thinking_cut", False) and _boost_after_thinking(kwargs, key):
                 extra += 1
                 continue
@@ -703,10 +715,10 @@ async def call_llm(client: Any, retries: int = len(RETRY_DELAYS) + 1, **kwargs: 
             if not transient(e):
                 raise
             last = e
-            _breaker_record(key, False)
+            _breaker_record(bkey, False)
             if attempt - extra < retries - 1:
                 delay = RETRY_DELAYS[min(attempt - extra, len(RETRY_DELAYS) - 1)] * random.uniform(0.8, 1.3)
-                logger.warning(f"LLM {key}: {type(e).__name__} ({getattr(e, 'status_code', '')}), "
+                logger.warning(f"LLM {bkey}: {type(e).__name__} ({getattr(e, 'status_code', '')}), "
                                f"попытка {attempt - extra + 1}/{retries}, ждём {delay:.0f} с")
                 await asyncio.sleep(delay)
     raise mark_exhausted(last) if last else RuntimeError("LLM: попытки исчерпаны")
@@ -735,6 +747,7 @@ class _Completions:
             return await self._raw.chat.completions.create(**kwargs)
         kwargs = dict(kwargs)
         key = _server_key(self._raw)
+        bkey = _model_key(key, kwargs)   # предохранитель и журнал — по модели
         # Сбои сервера повторяются только здесь (PROXY_RETRIES): исчерпав попытки, исключение помечается, и
         # async_retry вызывающего (вызовы экспертизы) его не повторяет — повторы не перемножаются
         retries = max(1, int(self._retries if self._retries is not None else PROXY_RETRIES))
@@ -743,7 +756,7 @@ class _Completions:
         for attempt in range(retries + 4):
             if attempt - extra >= retries:
                 break
-            await _breaker_wait(key)
+            await _breaker_wait(bkey)
             _count("requests")
             try:
                 async with _gated(key):
@@ -752,7 +765,7 @@ class _Completions:
                     call = (_create_streamed(self._raw, request, key) if _setting("LLM_STREAM_RESPONSES", False)
                             else self._raw.chat.completions.create(**request))
                     resp = await _bounded(call, key)
-                _breaker_record(key, True)
+                _breaker_record(bkey, True)
                 choice = (getattr(resp, "choices", None) or [None])[0]
                 text = _log_empty(kwargs, getattr(getattr(choice, "message", None), "content", None) or "", choice) \
                     if choice is not None else "-"
@@ -779,10 +792,10 @@ class _Completions:
                 if not transient(e):
                     raise
                 last = e
-                _breaker_record(key, False)
+                _breaker_record(bkey, False)
                 if attempt - extra < retries - 1:
                     delay = RETRY_DELAYS[min(attempt - extra, len(RETRY_DELAYS) - 1)] * random.uniform(0.8, 1.3)
-                    logger.warning(f"LLM {key}: {type(e).__name__} ({getattr(e, 'status_code', '')}), "
+                    logger.warning(f"LLM {bkey}: {type(e).__name__} ({getattr(e, 'status_code', '')}), "
                                    f"попытка {attempt - extra + 1}/{retries}, ждём {delay:.0f} с")
                     await asyncio.sleep(delay)
         raise mark_exhausted(last) if last else RuntimeError("LLM: попытки исчерпаны")
