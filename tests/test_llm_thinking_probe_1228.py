@@ -34,3 +34,35 @@ class ThinkingProbeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProbeRaceTest(unittest.TestCase):
+    """Проба решается только запросом без параметра (28.12.2026: параллельный 503 с параметром её отменял)."""
+
+    def setUp(self):
+        for x in (lr._THINKING_REJECTED, lr._THINKING_PROBE, lr._THINKING_PROBED_AT):
+            x.clear()
+
+    def test_parallel_failure_with_param_does_not_cancel(self):
+        import asyncio
+        import types
+        from unittest import mock
+
+        seen = []
+
+        async def create(**kw):
+            has = "chat_template_kwargs" in (kw.get("extra_body") or {})
+            seen.append(has)
+            if has:
+                raise Err(503)   # qwen4: 503 на любой запрос с enable_thinking
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(
+                message=types.SimpleNamespace(content="ok"), finish_reason="stop")])
+
+        raw = types.SimpleNamespace(base_url="http://qwen4-test",
+                                    chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
+        client = lr.ResilientClient(raw, retries=2)
+        with mock.patch.object(lr, "RETRY_DELAYS", (0.0,)), mock.patch.object(lr, "BREAKER_FAILS", 100):
+            resp = asyncio.run(client.chat.completions.create(model="m", messages=[{"role": "user", "content": "x"}]))
+        self.assertEqual(resp.choices[0].message.content, "ok")
+        self.assertEqual(seen, [True, False])
+        self.assertIn("http://qwen4-test [m]", lr._THINKING_REJECTED)   # отказ подтверждён

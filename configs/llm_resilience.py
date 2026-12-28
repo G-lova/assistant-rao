@@ -308,6 +308,11 @@ def _thinking_rejected(e: BaseException, key: str) -> bool:
     return False
 
 
+def _has_thinking_param(request: Dict[str, Any]) -> bool:
+    """В запросе есть ``chat_template_kwargs`` (отправлен с выключением рассуждения)."""
+    return "chat_template_kwargs" in (request.get("extra_body") or {}) or "chat_template_kwargs" in request
+
+
 def _thinking_probe_done(key: str, ok: bool) -> None:
     """Итог пробного повтора без ``chat_template_kwargs``: удался — параметр больше не отправляется этой модели;
     не удался — сервер недоступен сам по себе, параметр возвращается (следующий 5xx снова проверит)."""
@@ -719,11 +724,18 @@ async def call_llm(client: Any, retries: int = len(RETRY_DELAYS) + 1, **kwargs: 
             break
         await _breaker_wait(bkey)
         _count("requests")
+        sent_param = True   # до сборки запроса — как с параметром (проба не решается)
         try:
             async with _gated(key):
-                text = await _bounded(_create(client, stream, _sdk(kwargs, bkey)), key)
+                # запрос собирается после ожидания очереди: проба могла убрать параметр, пока ждали.
+                # Пробу «без enable_thinking» решает только запрос, ушедший без параметра (28.12.2026: параллельные
+                # запросы с параметром, отправленные до пробы, отменяли её своим 503)
+                request = _sdk(kwargs, bkey)
+                sent_param = _has_thinking_param(request)
+                text = await _bounded(_create(client, stream, request), key)
             _breaker_record(bkey, True)
-            _thinking_probe_done(bkey, True)
+            if not sent_param:
+                _thinking_probe_done(bkey, True)
             if getattr(text, "thinking_cut", False) and _boost_after_thinking(kwargs, key):
                 extra += 1
                 continue
@@ -754,7 +766,8 @@ async def call_llm(client: Any, retries: int = len(RETRY_DELAYS) + 1, **kwargs: 
                 raise
             last = e
             _breaker_record(bkey, False)
-            _thinking_probe_done(bkey, False)
+            if not sent_param:
+                _thinking_probe_done(bkey, False)
             if attempt - extra < retries - 1:
                 delay = RETRY_DELAYS[min(attempt - extra, len(RETRY_DELAYS) - 1)] * random.uniform(0.8, 1.3)
                 logger.warning(f"LLM {bkey}: {type(e).__name__} ({getattr(e, 'status_code', '')}), "
@@ -797,15 +810,18 @@ class _Completions:
                 break
             await _breaker_wait(bkey)
             _count("requests")
+            sent_param = True   # до сборки запроса — как с параметром (проба не решается)
             try:
                 async with _gated(key):
                     request = _sdk(kwargs, bkey)
+                    sent_param = _has_thinking_param(request)   # см. первый вызов: пробу решает запрос без параметра
                     # потоком: шлюз не обрывает длинную генерацию по таймауту начала ответа (504 через 90 с)
                     call = (_create_streamed(self._raw, request, key) if _setting("LLM_STREAM_RESPONSES", False)
                             else self._raw.chat.completions.create(**request))
                     resp = await _bounded(call, key)
                 _breaker_record(bkey, True)
-                _thinking_probe_done(bkey, True)
+                if not sent_param:
+                    _thinking_probe_done(bkey, True)
                 choice = (getattr(resp, "choices", None) or [None])[0]
                 text = _log_empty(kwargs, getattr(getattr(choice, "message", None), "content", None) or "", choice) \
                     if choice is not None else "-"
@@ -833,7 +849,8 @@ class _Completions:
                     raise
                 last = e
                 _breaker_record(bkey, False)
-                _thinking_probe_done(bkey, False)
+                if not sent_param:
+                    _thinking_probe_done(bkey, False)
                 if attempt - extra < retries - 1:
                     delay = RETRY_DELAYS[min(attempt - extra, len(RETRY_DELAYS) - 1)] * random.uniform(0.8, 1.3)
                     logger.warning(f"LLM {bkey}: {type(e).__name__} ({getattr(e, 'status_code', '')}), "
