@@ -993,3 +993,7 @@ RM_EIS_FILES_API_ENVS: tuple = ("stage", "prod")
 
 # Пересборка фактов XML без модели (POST /xml/reparse-facts, /checks/reparse): XML одновременно (23.12.2026)
 RM_REPARSE_CONCURRENCY = 8
+
+# Частота запросов к API файлов ЕИС внешней системы на процесс worker (28.12.2026). У API — 600 запросов/мин на IP
+# на все процессы; лимит ЕИС (1,5/с) к нему больше не применяется
+RM_EIS_FILES_API_RPS = 5.0

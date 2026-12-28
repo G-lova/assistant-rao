@@ -86,3 +86,13 @@ class EisFilesApiTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ApiRateLimiterTest(unittest.TestCase):
+    def test_limiter_per_loop(self):
+        async def get():
+            return api.api_rate_limiter()
+
+        a, b = asyncio.run(get()), asyncio.run(get())
+        self.assertIsNot(a, b)          # новый цикл — новый лимитер
+        self.assertEqual(a.rate, float(getattr(settings, "RM_EIS_FILES_API_RPS", 5.0)))

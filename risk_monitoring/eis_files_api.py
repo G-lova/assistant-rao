@@ -93,6 +93,27 @@ def auth_headers(url: Optional[str]) -> Dict[str, str]:
     return {"Authorization": f"Bearer {token}"} if token else {}
 
 
+_API_LIMITERS: Dict[Any, Any] = {}
+
+
+def api_rate_limiter():
+    """Лимит частоты запросов к API файлов ЕИС (``RM_EIS_FILES_API_RPS``, по умолчанию 5/с) — свой на цикл событий.
+
+    У API лимит 600 запросов в минуту на IP (общий для всех процессов worker), поэтому на процесс — с запасом.
+    Отдельный на цикл: Celery запускает новый цикл на задачу, а замок лимитера привязан к циклу.
+    """
+    import asyncio
+
+    from configs.rate_limiter import TokenBucket
+
+    loop = asyncio.get_running_loop()
+    lim = _API_LIMITERS.get(loop)
+    if lim is None:
+        _API_LIMITERS.clear()  # циклы прошлых задач закрыты — их лимитеры не нужны
+        lim = _API_LIMITERS[loop] = TokenBucket(rate=float(getattr(settings, "RM_EIS_FILES_API_RPS", 5.0)))
+    return lim
+
+
 def with_file_url(row: Dict[str, Any], key: str = "url", id_key: str = "id") -> Dict[str, Any]:
     """Подменяет в строке файла адрес хранилища на адрес API (на месте; строка возвращается для цепочек)."""
     if row.get("path") or str(row.get(key) or "").find("/storage/") >= 0:
