@@ -663,7 +663,9 @@ def passport_block(profile: Optional[Dict[str, Any]], extraction: Optional[Dict[
         "purpose": pr.get("purpose"),
         "structure": {
             "main_sections": pr.get("main_sections") or [],
-            **(pr.get("structure") or {}),
+            # модель (qwen4, 28.12.2026) возвращала structure списком разделов — тогда это разделы, а не словарь
+            **(pr["structure"] if isinstance(pr.get("structure"), dict) else
+               ({"sections": pr["structure"]} if isinstance(pr.get("structure"), list) else {})),
         },
         "key_conditions": pr.get("key_conditions") or [],
         "semantics": {
