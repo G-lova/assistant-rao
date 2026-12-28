@@ -173,6 +173,34 @@ async def ocr_image(processor: Any, image_path: str, file_name: str, penalty: fl
     return "[Ошибка при анализе изображения]"
 
 
+def page_dpi(path: str, index: int, dpi: int = OCR_DPI, max_pixels: int = OCR_MAX_PIXELS * 2) -> int:
+    """Разрешение рендера страницы: не больше ``dpi`` и так, чтобы страница не превысила ``max_pixels``.
+
+    Большие форматы (чертежи А1–А0) при 200 dpi давали 94 млн пикселей — предупреждение Pillow о «бомбе распаковки»
+    (28.12.2026), сотни МБ памяти на страницу, а с 179 млн — ошибка. После рендера страница всё равно уменьшается до
+    ``OCR_MAX_PIXELS`` (:func:`fit_image`), поэтому рендерить крупнее вдвое — без потери качества OCR.
+
+    Args:
+        path: PDF.
+        index: Номер страницы с 0.
+        dpi: Разрешение по умолчанию.
+        max_pixels: Предел пикселей страницы при рендере.
+
+    Returns:
+        int: Разрешение (не меньше 50).
+    """
+    try:
+        from pypdf import PdfReader
+
+        box = PdfReader(path).pages[index].mediabox
+        w_in, h_in = float(box.width) / 72.0, float(box.height) / 72.0   # пункты → дюймы
+    except Exception:  # noqa: BLE001 — размер не прочитан: прежнее разрешение
+        return dpi
+    if w_in <= 0 or h_in <= 0 or w_in * h_in * dpi * dpi <= max_pixels:
+        return dpi
+    return max(50, int((max_pixels / (w_in * h_in)) ** 0.5))
+
+
 def shrink_image(path: str, factor: float) -> Tuple[int, int]:
     """Уменьшает JPEG на месте (каждая сторона × ``factor``).
 
@@ -263,7 +291,9 @@ async def read_pdf(path: str, file_name: str, processor: Any, concurrency: int =
             async def one(i: int) -> None:
                 """Рендер и распознавание одной страницы."""
                 async with sem:
-                    imgs = await asyncio.to_thread(convert_from_path, path, dpi=OCR_DPI, first_page=i + 1, last_page=i + 1)
+                    # разрешение по размеру страницы: чертежи большого формата не рендерятся в десятки млн пикселей
+                    dpi = await asyncio.to_thread(page_dpi, path, i)
+                    imgs = await asyncio.to_thread(convert_from_path, path, dpi=dpi, first_page=i + 1, last_page=i + 1)
                     text, status = await ocr_page(processor, imgs[0], tmp, i + 1, file_name)
                     if status != "ok":
                         suspect.append(i + 1)
