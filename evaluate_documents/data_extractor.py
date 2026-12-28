@@ -236,6 +236,10 @@ class DataExtractor:
                 return None
 
             raw_response = (response.choices[0].message.content or "").strip()
+            # qwen4 (28.12.2026) оборачивает JSON в ```json … ``` и/или <think>…</think>: без этого каждый блок шёл
+            # через «JSON не разобран … восстанавливаю» и ошибочно считался обрезанным
+            raw_response = re.sub(r"(?s)^<think>.*?</think>\s*", "", raw_response)
+            raw_response = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_response).strip()
             if not raw_response:
                 # модель вернула пустой ответ (content = null, 02.11.2026: prod_multimodal_llm) — не исключение
                 logger.warning(f"Пустой ответ модели (извлечение данных) для '{filename}': "

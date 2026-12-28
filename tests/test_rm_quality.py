@@ -1409,3 +1409,15 @@ class MergeFindingsTwiceTest(unittest.TestCase):
                   "source": "file", "evidence": [{"fragment": f"q{i}"}]} for i in range(16)]
         d = next(x for x in passport.merge_risks(risks, fz=44) if x["rule_id"] == "DOC-007")
         self.assertEqual(len(d["evidence"]), 16)
+
+
+class FencedJsonTest(unittest.TestCase):
+    """Ответ в ```json … ``` разбирается сразу, без «восстановления» (28.12.2026, qwen4)."""
+
+    def test_strip(self):
+        import re
+
+        raw = '```json\n{"a": 1}\n```'
+        raw = re.sub(r"(?s)^<think>.*?</think>\s*", "", raw)
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw).strip()
+        self.assertEqual(raw, '{"a": 1}')
