@@ -349,7 +349,9 @@ TAG_EVENTS: Dict[str, str] = {
     # исполнение и расторжение «большой закупки» в ЦРК — схемы 44-ФЗ 17.0 (20.12.2026, «what is new» FCSNF-30614:
     # миграция РДИК → ЦРК). Без них такие документы шли бы «Прочим событием» (OTH-000), и статус закупки не видел бы
     # расторжения. Публичная и непубличная (Closed) версии документа — одно событие.
-    **{pre + t: code for pre in ("ce", "ceClosed") for t, code in (
+    # 28.12.2026, схемы 17.0 итерация 4: те же сведения с префиксом cem (подсистема РПЕС, электронное исполнение) —
+    # cemContractExecution…, cemClosedContractExecution…, cemContractBankGuarantee…
+    **{pre + t: code for pre in ("ce", "ceClosed", "cem", "cemClosed") for t, code in (
         ("ContractExecutionPayment", "CON-005"),            # оплата (возврат оплаты)
         ("ContractExecutionDocAcceptance", "CON-005"),      # исполнение по документу о приёмке
         ("ContractExecutionPenaltyAccrual", "CON-013"),     # начисление неустойки
@@ -362,7 +364,8 @@ TAG_EVENTS: Dict[str, str] = {
         ("ContractBankGuaranteeTermination", "CON-008"),    # прекращение обязательств по гарантии (только Closed)
         ("ContractBankGuaranteeTerminationInvalid", "CON-008"),
         ("ContractBankGuaranteeReturn", "CON-008"),         # возврат гарантии (только Closed)
-        ("ContractBankGuaranteeReturnInvalid", "CON-008"))},
+        ("ContractBankGuaranteeReturnInvalid", "CON-008"),
+        ("ContractExecutionDocAcceptanceCancel", "CON-008"))},  # отмена документа о приёмке (cem, итерация 4)
     **{pre + t: code for pre in ("cp", "cpClosed") for t, code in (
         ("ContractTerminationSign", "CON-007"),             # подписанные сведения о расторжении
         ("ContractTerminationProject", "CON-008"),          # проект сведений о расторжении — ещё не расторжение
