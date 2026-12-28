@@ -410,6 +410,14 @@ class AIFileAnalyzer:
         rows = await rm_sql.fetch_rows(self.data_fetcher, "files_meta.sql", head=[self.storage_path], conv=_none,
                                        ids=file_ids)
         # /storage/<путь> → /api/risk-monitoring/eis/files/{id}, если API включено для окружения (21.12.2026)
+        from risk_monitoring.eis_filestore import new_url
+
+        for r in rows:
+            # ссылка ЕИС — на новый адрес файлового хранилища (Альбом ТФФ 17.0, п. 5.2)
+            if r.get("source_url"):
+                old_src, r["source_url"] = r["source_url"], new_url(r["source_url"])
+                if r.get("url") == old_src:
+                    r["url"] = r["source_url"]
         return [eis_files_api.with_file_url(r) for r in rows]
 
     async def _query(self, name: str, head: List[Any] = (), **lists: List[Any]) -> List[Dict[str, Any]]:
@@ -419,6 +427,11 @@ class AIFileAnalyzer:
 
     def _with_url(self, r: Dict[str, Any]) -> Dict[str, Any]:
         """Добавляет ссылку для скачивания: хранилище внешней системы (``path``) или ЕИС (``source_url``)."""
+        # ссылка ЕИС — на новый адрес файлового хранилища (Альбом ТФФ 17.0, п. 5.2: старые ссылки — до 01.01.2027)
+        from risk_monitoring.eis_filestore import new_url
+
+        if r.get("source_url"):
+            r["source_url"] = new_url(r["source_url"])
         r["url"] = f"{self.storage_path}{r['path']}" if r.get("path") else r.get("source_url")
         return eis_files_api.with_file_url(r)
 

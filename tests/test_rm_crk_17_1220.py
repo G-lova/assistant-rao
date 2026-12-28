@@ -44,3 +44,16 @@ class CrkTagsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CemTagsTest(unittest.TestCase):
+    """Схемы 17.0 итерация 4: исполнение с префиксом cem — те же события, что ce (28.12.2026)."""
+
+    def test_cem(self):
+        from risk_monitoring import risk_catalog as rc
+        from risk_monitoring import xml_events as xe
+
+        self.assertEqual(rc.TAG_EVENTS["cemContractExecutionDocAcceptance"], "CON-005")
+        self.assertEqual(rc.TAG_EVENTS["cemClosedContractExecutionPenaltyAccrual"], "CON-013")
+        self.assertEqual(rc.TAG_EVENTS["cemContractExecutionDocAcceptanceCancel"], "CON-008")
+        self.assertIn("cemContractExecutionPenaltyHolding", xe.PENALTY_TAGS)

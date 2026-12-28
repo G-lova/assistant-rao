@@ -560,7 +560,9 @@ def extract_facts(tag: str, body: Dict[str, Any]) -> Dict[str, Any]:
         f["termination_reason"] = _first(term[0], ["name", "reason"])
         f["termination_date"] = _first(term[0], ["terminationDate", "date", "paid"])
     f["final_stage"] = str(_first(body, ["finalStageExecution", "isFinalStage", "finalStage"]) or "").lower() == "true" or None
-    f.update(acceptance_facts(body))
+    # отмена документа о приёмке / сведений об исполнении — не приёмка (28.12.2026: cem…DocAcceptanceCancel)
+    if "Cancel" not in (tag or ""):
+        f.update(acceptance_facts(body))
     # checkResult — и решение по жалобе (есть блок complaint), и результат внеплановой проверки (base/unplannedCheck)
     if tag == "checkResult" and not isinstance(body.get("complaint"), dict):
         f.update(check_facts(body))
@@ -1176,7 +1178,7 @@ MODIFICATION_REASON_RISKS = {
 }
 CLAIM_TAGS = {"claimsCorrespondenceNotice", "parClaimsCorrespondenceNotice"}
 # Неустойка в ЦРК (схемы 17.0): начисление, удержание, списание — меры ответственности по контракту → CTR-019
-PENALTY_TAGS = {pre + "ContractExecutionPenalty" + kind for pre in ("ce", "ceClosed")
+PENALTY_TAGS = {pre + "ContractExecutionPenalty" + kind for pre in ("ce", "ceClosed", "cem", "cemClosed")
                 for kind in ("Accrual", "Holding", "WriteOff")}
 APPLICATION_CANCEL_TAGS = {"epNoticeApplicationCancel"}
 

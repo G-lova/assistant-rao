@@ -18,9 +18,13 @@ JOIN risk_monitoring_eis_archives a ON a.id = x.eis_archive_id
 WHERE (x.entry_name LIKE 'contractProcedure%'
        OR x.entry_name LIKE 'pprf615ContractProcedure%'
        OR x.entry_name LIKE 'ceContractExecution%'
-       OR x.entry_name LIKE 'ceClosedContractExecution%')
+       OR x.entry_name LIKE 'ceClosedContractExecution%'
+       -- схемы 17.0 итерация 4 (28.12.2026): то же с префиксом cem (РПЕС)
+       OR x.entry_name LIKE 'cemContractExecution%'
+       OR x.entry_name LIKE 'cemClosedContractExecution%')
   AND x.entry_name NOT LIKE 'contractProcedureUnilateralRefusal%'
   AND x.entry_name NOT LIKE 'contractProcedureCancel%'
+  AND x.entry_name NOT LIKE '%Cancel%'
   AND x.risk_monitoring_contract_id IS NOT NULL
   AND COALESCE(x.created_at, x.updated_at) >= ?
   AND JSON_EXTRACT(x.ai_analysis, '$.facts.accept_date_source') IS NULL

@@ -114,7 +114,9 @@ class EisNews2026Test(unittest.TestCase):
         self.assertNotIn("Мебел".lower(), norms.digest("docTrebContentRequestFiles", 44, "2026-12-31").lower())
         self.assertIn("мебели", norms.digest("docTrebContentRequestFiles", 44, "2027-01-01"))
         self.assertIn("моторного топлива", norms.digest("docObosnNMCKFiles", 44, "2026-12-31"))
-        self.assertNotIn("моторного топлива", norms.digest("docObosnNMCKFiles", 44, "2027-01-01"))
+        # ПП РФ № 1752 (19.12.2026): приостановка продлена до 30.06.2027
+        self.assertIn("моторного топлива", norms.digest("docObosnNMCKFiles", 44, "2027-01-01"))
+        self.assertNotIn("моторного топлива", norms.digest("docObosnNMCKFiles", 44, "2027-07-01"))
         self.assertIn("ПП РФ № 1493", norms.digest(None, 223, "2027-01-01"))
         self.assertNotIn("ПП РФ № 1493", norms.digest(None, 223, "2026-12-31"))
 
