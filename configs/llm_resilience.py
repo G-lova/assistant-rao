@@ -169,6 +169,12 @@ def fit_output(error: BaseException, kwargs: Dict[str, Any]) -> bool:
 
 
 _THINKING_REJECTED: set = set()   # серверы, отклонившие chat_template_kwargs (400) — больше не отправляем
+# Модели, на которых проверяется отказ от chat_template_kwargs по 5xx (28.12.2026): qwen4 на llmhub отвечает 503
+# мгновенно на любой запрос с enable_thinking=false. Пробный повтор без параметра: удался — отказ подтверждён,
+# снова сбой — сервер действительно недоступен, параметр возвращается
+_THINKING_PROBE: set = set()
+_THINKING_PROBED_AT: Dict[str, float] = {}   # когда модель последний раз проверялась (не чаще THINKING_REPROBE_SEC)
+THINKING_REPROBE_SEC = 600
 
 
 def _setting(name: str, default: Any) -> Any:
@@ -275,14 +281,45 @@ def _nonce_prefix(messages: Any) -> Any:
 
 
 def _thinking_rejected(e: BaseException, key: str) -> bool:
-    """Сервер отклонил ``chat_template_kwargs`` (400) — запоминаем и повторяем без него."""
+    """Сервер отклонил ``chat_template_kwargs`` — запоминаем и повторяем без него (попытка не тратится).
+
+    400 с упоминанием параметра — отказ сразу. 502/503 на запрос с параметром (28.12.2026: qwen4 на llmhub) —
+    пробный повтор без него (:data:`_THINKING_PROBE`): результат фиксирует :func:`_thinking_probe_done`.
+
+    Args:
+        e: Исключение запроса.
+        key: Ключ модели (сервер + модель).
+    """
     msg = str(e)
-    if getattr(e, "status_code", None) == 400 and ("chat_template_kwargs" in msg or "enable_thinking" in msg) \
-            and key not in _THINKING_REJECTED:
+    status = getattr(e, "status_code", None)
+    if key in _THINKING_REJECTED or not _setting("LLM_DISABLE_THINKING", True):
+        return False
+    if status == 400 and ("chat_template_kwargs" in msg or "enable_thinking" in msg):
         _THINKING_REJECTED.add(key)
         logger.warning(f"LLM {key}: сервер не принимает chat_template_kwargs — рассуждение не выключается")
         return True
+    if status in (502, 503) and key not in _THINKING_PROBE \
+            and time.monotonic() - _THINKING_PROBED_AT.get(key, -1e9) >= THINKING_REPROBE_SEC:
+        _THINKING_PROBED_AT[key] = time.monotonic()
+        _THINKING_PROBE.add(key)
+        _THINKING_REJECTED.add(key)
+        logger.warning(f"LLM {key}: {status} на запрос с enable_thinking=false — пробую без параметра")
+        return True
     return False
+
+
+def _thinking_probe_done(key: str, ok: bool) -> None:
+    """Итог пробного повтора без ``chat_template_kwargs``: удался — параметр больше не отправляется этой модели;
+    не удался — сервер недоступен сам по себе, параметр возвращается (следующий 5xx снова проверит)."""
+    if key not in _THINKING_PROBE or key not in _THINKING_REJECTED:
+        return
+    if ok:
+        logger.warning(f"LLM {key}: без enable_thinking ответ получен — модель не принимает параметр, рассуждение "
+                       f"не выключается (уровень задаётся промптом)")
+        _THINKING_PROBE.discard(key)
+    else:
+        _THINKING_REJECTED.discard(key)
+        _THINKING_PROBE.discard(key)
 
 
 def _boost_after_thinking(kwargs: Dict[str, Any], key: str) -> bool:
@@ -684,8 +721,9 @@ async def call_llm(client: Any, retries: int = len(RETRY_DELAYS) + 1, **kwargs: 
         _count("requests")
         try:
             async with _gated(key):
-                text = await _bounded(_create(client, stream, _sdk(kwargs, key)), key)
+                text = await _bounded(_create(client, stream, _sdk(kwargs, bkey)), key)
             _breaker_record(bkey, True)
+            _thinking_probe_done(bkey, True)
             if getattr(text, "thinking_cut", False) and _boost_after_thinking(kwargs, key):
                 extra += 1
                 continue
@@ -700,7 +738,7 @@ async def call_llm(client: Any, retries: int = len(RETRY_DELAYS) + 1, **kwargs: 
                 continue
             return str(text)
         except Exception as e:  # noqa: BLE001
-            if _thinking_rejected(e, key):
+            if _thinking_rejected(e, bkey):
                 extra += 1
                 continue
             if stream and getattr(e, "status_code", None) == 400 and "stream" in str(e).lower():
@@ -716,6 +754,7 @@ async def call_llm(client: Any, retries: int = len(RETRY_DELAYS) + 1, **kwargs: 
                 raise
             last = e
             _breaker_record(bkey, False)
+            _thinking_probe_done(bkey, False)
             if attempt - extra < retries - 1:
                 delay = RETRY_DELAYS[min(attempt - extra, len(RETRY_DELAYS) - 1)] * random.uniform(0.8, 1.3)
                 logger.warning(f"LLM {bkey}: {type(e).__name__} ({getattr(e, 'status_code', '')}), "
@@ -760,12 +799,13 @@ class _Completions:
             _count("requests")
             try:
                 async with _gated(key):
-                    request = _sdk(kwargs, key)
+                    request = _sdk(kwargs, bkey)
                     # потоком: шлюз не обрывает длинную генерацию по таймауту начала ответа (504 через 90 с)
                     call = (_create_streamed(self._raw, request, key) if _setting("LLM_STREAM_RESPONSES", False)
                             else self._raw.chat.completions.create(**request))
                     resp = await _bounded(call, key)
                 _breaker_record(bkey, True)
+                _thinking_probe_done(bkey, True)
                 choice = (getattr(resp, "choices", None) or [None])[0]
                 text = _log_empty(kwargs, getattr(getattr(choice, "message", None), "content", None) or "", choice) \
                     if choice is not None else "-"
@@ -782,7 +822,7 @@ class _Completions:
                     continue
                 return resp
             except Exception as e:  # noqa: BLE001
-                if _thinking_rejected(e, key):
+                if _thinking_rejected(e, bkey):
                     extra += 1
                     continue
                 _count("failed")
@@ -793,6 +833,7 @@ class _Completions:
                     raise
                 last = e
                 _breaker_record(bkey, False)
+                _thinking_probe_done(bkey, False)
                 if attempt - extra < retries - 1:
                     delay = RETRY_DELAYS[min(attempt - extra, len(RETRY_DELAYS) - 1)] * random.uniform(0.8, 1.3)
                     logger.warning(f"LLM {bkey}: {type(e).__name__} ({getattr(e, 'status_code', '')}), "

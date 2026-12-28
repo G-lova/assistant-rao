@@ -81,7 +81,9 @@ async def _probe(session: Any, m: Dict[str, str]) -> Dict[str, Any]:
             async with session.post(_endpoint(m), json=body, headers=headers) as r:
                 res["status"] = r.status
                 text = (await r.text())[:200]
-            if r.status == 400 and i + 1 < len(bodies):
+            # 400 или 502/503 на запрос с enable_thinking=false (qwen4 на llmhub, 28.12.2026) — проверяем без него
+            if r.status in (400, 502, 503) and i + 1 < len(bodies):
+                res["thinking_param_rejected"] = True
                 continue
             res["ok"] = 200 <= r.status < 300
             if not res["ok"]:
