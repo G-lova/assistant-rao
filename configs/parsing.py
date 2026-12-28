@@ -1235,14 +1235,15 @@ class CloudStorageParser(EISSoapMixin):
             Dict с результатом скачивания в унифицированном формате
         """
         try:
-            # Ждём «разрешения» от глобального лимитера ПЕРЕД запросом
-            await self.rate_limiter.acquire()
-            
-            headers = {"User-Agent": "Mozilla/5.0 (compatible; procurement-checker/1.0)"}
             # API файлов ЕИС внешней системы (/api/risk-monitoring/eis/…, 21.12.2026) — Bearer-токен площадки;
             # к остальным адресам заголовок не добавляется
-            from risk_monitoring.eis_files_api import auth_headers
+            from risk_monitoring.eis_files_api import api_rate_limiter, auth_headers
             api_auth = auth_headers(url)
+            # Ждём «разрешения» лимитера ПЕРЕД запросом: для ЕИС — 1,5 запроса/с, для API файлов внешней системы —
+            # свой лимит (28.12.2026: архивы шли по 0,67 с через лимит ЕИС при лимите API 600 запросов/мин)
+            await (api_rate_limiter() if api_auth else self.rate_limiter).acquire()
+
+            headers = {"User-Agent": "Mozilla/5.0 (compatible; procurement-checker/1.0)"}
             if api_auth:
                 # адрес без токена: видно в журнале, что файл идёт через API, а не через /storage/
                 logger.info(f"Скачивание через API файлов ЕИС: {url}")

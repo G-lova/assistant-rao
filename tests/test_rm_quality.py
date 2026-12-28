@@ -892,8 +892,18 @@ class ThinkingModelTest(unittest.TestCase):
 
     def test_disable_and_boost(self):
         """Рассуждение выключается в запросе (схема сохраняется); пустой ответ после рассуждения — повтор с
-        бо́льшим лимитом; сервер, отклонивший параметр, получает запрос без него."""
+        бо́льшим лимитом; сервер, отклонивший параметр, получает запрос без него.
+
+        Прежний способ (``LLM_REASONING_PARAM = enable_thinking``); reasoning_effort — test_llm_thinking_probe_1228."""
         import asyncio
+
+        from unittest import mock
+
+        from configs import settings as _st
+
+        patch = mock.patch.object(_st, "LLM_REASONING_PARAM", "enable_thinking", create=True)
+        patch.start()
+        self.addCleanup(patch.stop)
 
         from tests.stubs import stubbed_import
 

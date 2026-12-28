@@ -91,7 +91,37 @@ def parse_json(raw: str) -> Any:
     raise ValueError("В ответе модели нет JSON")
 
 
+class ReasoningClient:
+    """Клиент смысловых задач: тот же клиент модели с уровнем рассуждения ``LLM_REASONING_SEMANTIC`` (28.12.2026).
+
+    ``call_llm`` читает ``reasoning_level`` и передаёт его в запрос (``reasoning_effort``); прочие атрибуты —
+    от исходного клиента.
+    """
+
+    def __init__(self, inner: Any, level: str):
+        self.inner_client = inner
+        self.reasoning_level = level
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner_client, name)
+
+
 def reasoning_llm(default_client: Any = None, default_model: Optional[str] = None) -> Tuple[Any, str]:
+    """Клиент и модель для смысловых задач риск-мониторинга с уровнем рассуждения ``LLM_REASONING_SEMANTIC``.
+
+    Модель и сервер — как прежде (``RM_REASONING_MODEL`` / ``RM_REASONING_API_URL``, иначе ``get_llm()``).
+
+    Returns:
+        Tuple[Any, str]: ``(клиент, модель)``.
+    """
+    from configs import settings
+
+    client, model = _reasoning_llm(default_client, default_model)
+    level = str(getattr(settings, "LLM_REASONING_SEMANTIC", "") or "")
+    return (ReasoningClient(client, level) if level else client), model
+
+
+def _reasoning_llm(default_client: Any = None, default_model: Optional[str] = None) -> Tuple[Any, str]:
     """Клиент и модель для смысловых задач риск-мониторинга.
 
     Args:

@@ -71,8 +71,8 @@ async def _probe(session: Any, m: Dict[str, str]) -> Dict[str, Any]:
         bodies = [{"model": m["model"], "input": ["проверка"]}]
     else:
         msg = {"model": m["model"], "messages": [{"role": "user", "content": "ok"}], "max_tokens": 1}
-        # рассуждение выключаем; сервер, не принимающий chat_template_kwargs (400), проверяем без него
-        bodies = [dict(msg, chat_template_kwargs={"enable_thinking": False}), msg]
+        # рассуждение выключаем (reasoning_effort = none, как в сервисе); не принявший параметр сервер — без него
+        bodies = [dict(msg, reasoning_effort="none"), msg]
     res = {"role": m["role"], "model": m["model"], "host": urlparse(m["url"]).netloc, "ok": False, "status": None,
            "ms": None, "error": None}
     start = time.monotonic()
@@ -81,7 +81,7 @@ async def _probe(session: Any, m: Dict[str, str]) -> Dict[str, Any]:
             async with session.post(_endpoint(m), json=body, headers=headers) as r:
                 res["status"] = r.status
                 text = (await r.text())[:200]
-            # 400 или 502/503 на запрос с enable_thinking=false (qwen4 на llmhub, 28.12.2026) — проверяем без него
+            # 400 или 502/503 на запрос с параметром рассуждения — проверяем без него
             if r.status in (400, 502, 503) and i + 1 < len(bodies):
                 res["thinking_param_rejected"] = True
                 continue

@@ -201,11 +201,18 @@ def _sdk(kwargs: Dict[str, Any], key: Optional[str] = None) -> Dict[str, Any]:
     if "messages" in out:
         out["messages"] = _fold_system(out["messages"])   # длинный system-промпт → в сообщение user
         out["messages"] = _nonce_prefix(out["messages"])  # уникальное начало — мимо кэша префиксов сервера
-    if key not in _THINKING_REJECTED and _setting("LLM_DISABLE_THINKING", True):
+    level = str(kwargs.get("_reasoning") or _setting("LLM_REASONING_DEFAULT", "none") or "none")
+    param = _setting("LLM_REASONING_PARAM", "reasoning_effort")
+    if key not in _THINKING_REJECTED and _setting("LLM_DISABLE_THINKING", True) and param:
         extra = dict(out.get("extra_body") or {})
-        tpl = dict(extra.get("chat_template_kwargs") or {})
-        tpl.setdefault("enable_thinking", False)
-        extra["chat_template_kwargs"] = tpl
+        if param == "reasoning_effort":
+            # уровень рассуждения задачи (28.12.2026): none — массовые, high — смысловые (LLM_REASONING_*)
+            extra.setdefault("reasoning_effort", level)
+        elif level == "none":
+            # прежние модели: только выключение рассуждения через шаблон чата
+            tpl = dict(extra.get("chat_template_kwargs") or {})
+            tpl.setdefault("enable_thinking", False)
+            extra["chat_template_kwargs"] = tpl
         out["extra_body"] = extra
     return out
 
@@ -294,7 +301,7 @@ def _thinking_rejected(e: BaseException, key: str) -> bool:
     status = getattr(e, "status_code", None)
     if key in _THINKING_REJECTED or not _setting("LLM_DISABLE_THINKING", True):
         return False
-    if status == 400 and ("chat_template_kwargs" in msg or "enable_thinking" in msg):
+    if status == 400 and ("chat_template_kwargs" in msg or "enable_thinking" in msg or "reasoning_effort" in msg):
         _THINKING_REJECTED.add(key)
         logger.warning(f"LLM {key}: сервер не принимает chat_template_kwargs — рассуждение не выключается")
         return True
@@ -306,6 +313,12 @@ def _thinking_rejected(e: BaseException, key: str) -> bool:
         logger.warning(f"LLM {key}: {status} на запрос с enable_thinking=false — пробую без параметра")
         return True
     return False
+
+
+def _has_thinking_param(request: Dict[str, Any]) -> bool:
+    """В запросе есть ``chat_template_kwargs`` (отправлен с выключением рассуждения)."""
+    extra = request.get("extra_body") or {}
+    return any(k in extra or k in request for k in ("chat_template_kwargs", "reasoning_effort"))
 
 
 def _thinking_probe_done(key: str, ok: bool) -> None:
@@ -706,6 +719,10 @@ async def call_llm(client: Any, retries: int = len(RETRY_DELAYS) + 1, **kwargs: 
     Raises:
         Exception: Постоянная ошибка или последняя временная после исчерпания попыток.
     """
+    # уровень рассуждения клиента смысловых задач (llm_json.reasoning_llm, 28.12.2026)
+    if getattr(client, "reasoning_level", None) and "_reasoning" not in kwargs:
+        kwargs = {**kwargs, "_reasoning": client.reasoning_level}
+    client = getattr(client, "inner_client", client)
     client = getattr(client, "raw_client", client)   # ResilientClient: без вложенных повторов
     kwargs = dict(kwargs)
     key = _server_key(client)
@@ -719,11 +736,18 @@ async def call_llm(client: Any, retries: int = len(RETRY_DELAYS) + 1, **kwargs: 
             break
         await _breaker_wait(bkey)
         _count("requests")
+        sent_param = True   # до сборки запроса — как с параметром (проба не решается)
         try:
             async with _gated(key):
-                text = await _bounded(_create(client, stream, _sdk(kwargs, bkey)), key)
+                # запрос собирается после ожидания очереди: проба могла убрать параметр, пока ждали.
+                # Пробу «без enable_thinking» решает только запрос, ушедший без параметра (28.12.2026: параллельные
+                # запросы с параметром, отправленные до пробы, отменяли её своим 503)
+                request = _sdk(kwargs, bkey)
+                sent_param = _has_thinking_param(request)
+                text = await _bounded(_create(client, stream, request), key)
             _breaker_record(bkey, True)
-            _thinking_probe_done(bkey, True)
+            if not sent_param:
+                _thinking_probe_done(bkey, True)
             if getattr(text, "thinking_cut", False) and _boost_after_thinking(kwargs, key):
                 extra += 1
                 continue
@@ -754,7 +778,8 @@ async def call_llm(client: Any, retries: int = len(RETRY_DELAYS) + 1, **kwargs: 
                 raise
             last = e
             _breaker_record(bkey, False)
-            _thinking_probe_done(bkey, False)
+            if not sent_param:
+                _thinking_probe_done(bkey, False)
             if attempt - extra < retries - 1:
                 delay = RETRY_DELAYS[min(attempt - extra, len(RETRY_DELAYS) - 1)] * random.uniform(0.8, 1.3)
                 logger.warning(f"LLM {bkey}: {type(e).__name__} ({getattr(e, 'status_code', '')}), "
@@ -797,15 +822,18 @@ class _Completions:
                 break
             await _breaker_wait(bkey)
             _count("requests")
+            sent_param = True   # до сборки запроса — как с параметром (проба не решается)
             try:
                 async with _gated(key):
                     request = _sdk(kwargs, bkey)
+                    sent_param = _has_thinking_param(request)   # см. первый вызов: пробу решает запрос без параметра
                     # потоком: шлюз не обрывает длинную генерацию по таймауту начала ответа (504 через 90 с)
                     call = (_create_streamed(self._raw, request, key) if _setting("LLM_STREAM_RESPONSES", False)
                             else self._raw.chat.completions.create(**request))
                     resp = await _bounded(call, key)
                 _breaker_record(bkey, True)
-                _thinking_probe_done(bkey, True)
+                if not sent_param:
+                    _thinking_probe_done(bkey, True)
                 choice = (getattr(resp, "choices", None) or [None])[0]
                 text = _log_empty(kwargs, getattr(getattr(choice, "message", None), "content", None) or "", choice) \
                     if choice is not None else "-"
@@ -833,7 +861,8 @@ class _Completions:
                     raise
                 last = e
                 _breaker_record(bkey, False)
-                _thinking_probe_done(bkey, False)
+                if not sent_param:
+                    _thinking_probe_done(bkey, False)
                 if attempt - extra < retries - 1:
                     delay = RETRY_DELAYS[min(attempt - extra, len(RETRY_DELAYS) - 1)] * random.uniform(0.8, 1.3)
                     logger.warning(f"LLM {bkey}: {type(e).__name__} ({getattr(e, 'status_code', '')}), "
