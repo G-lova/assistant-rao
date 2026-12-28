@@ -742,6 +742,15 @@ PERIOD_SUMMARY_PUSH_ENABLED = True
 # возвращала пустой ответ (02.11.2026). Выключаем рассуждение (chat_template_kwargs.enable_thinking = false); если
 # сервер его не выключает — один повтор с бо́льшим лимитом ответа
 LLM_DISABLE_THINKING = True
+# Уровень рассуждения (28.12.2026, qwen4 на llmhub): параметр reasoning_effort вместо chat_template_kwargs —
+# qwen4 отвечает 503 на enable_thinking. Проверено на prod_multimodal_llm: none — 0 токенов рассуждения (0,8 с),
+# low — 270 (2,7 с), high — 393 (4,6 с); medium — 503, не использовать.
+# LLM_REASONING_PARAM: "reasoning_effort" | "enable_thinking" (прежние модели: только выключение) | "" (ничего не слать)
+LLM_REASONING_PARAM = "reasoning_effort"
+# По умолчанию — массовые задачи: тип документа, извлечение данных, OCR, резюме
+LLM_REASONING_DEFAULT = "none"
+# Смысловые задачи (клиент llm_json.reasoning_llm): события XML, противоречия, правила закупки, аналитика организаций
+LLM_REASONING_SEMANTIC = "high"
 # Ответ модели потоком (stream=True), собирается в обычный ответ (configs/llm_resilience.py): шлюз llmhub рвёт
 # запрос, если ответ не начался за 90 с (504), а длинное извлечение (до 4000 токенов при 45 ток/с под нагрузкой)
 # генерируется дольше — проверено scripts/llm_probe.py 15.11.2026. В потоке данные идут сразу, и шлюз не ждёт

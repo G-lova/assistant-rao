@@ -201,11 +201,18 @@ def _sdk(kwargs: Dict[str, Any], key: Optional[str] = None) -> Dict[str, Any]:
     if "messages" in out:
         out["messages"] = _fold_system(out["messages"])   # длинный system-промпт → в сообщение user
         out["messages"] = _nonce_prefix(out["messages"])  # уникальное начало — мимо кэша префиксов сервера
-    if key not in _THINKING_REJECTED and _setting("LLM_DISABLE_THINKING", True):
+    level = str(kwargs.get("_reasoning") or _setting("LLM_REASONING_DEFAULT", "none") or "none")
+    param = _setting("LLM_REASONING_PARAM", "reasoning_effort")
+    if key not in _THINKING_REJECTED and _setting("LLM_DISABLE_THINKING", True) and param:
         extra = dict(out.get("extra_body") or {})
-        tpl = dict(extra.get("chat_template_kwargs") or {})
-        tpl.setdefault("enable_thinking", False)
-        extra["chat_template_kwargs"] = tpl
+        if param == "reasoning_effort":
+            # уровень рассуждения задачи (28.12.2026): none — массовые, high — смысловые (LLM_REASONING_*)
+            extra.setdefault("reasoning_effort", level)
+        elif level == "none":
+            # прежние модели: только выключение рассуждения через шаблон чата
+            tpl = dict(extra.get("chat_template_kwargs") or {})
+            tpl.setdefault("enable_thinking", False)
+            extra["chat_template_kwargs"] = tpl
         out["extra_body"] = extra
     return out
 
@@ -294,7 +301,7 @@ def _thinking_rejected(e: BaseException, key: str) -> bool:
     status = getattr(e, "status_code", None)
     if key in _THINKING_REJECTED or not _setting("LLM_DISABLE_THINKING", True):
         return False
-    if status == 400 and ("chat_template_kwargs" in msg or "enable_thinking" in msg):
+    if status == 400 and ("chat_template_kwargs" in msg or "enable_thinking" in msg or "reasoning_effort" in msg):
         _THINKING_REJECTED.add(key)
         logger.warning(f"LLM {key}: сервер не принимает chat_template_kwargs — рассуждение не выключается")
         return True
@@ -310,7 +317,8 @@ def _thinking_rejected(e: BaseException, key: str) -> bool:
 
 def _has_thinking_param(request: Dict[str, Any]) -> bool:
     """В запросе есть ``chat_template_kwargs`` (отправлен с выключением рассуждения)."""
-    return "chat_template_kwargs" in (request.get("extra_body") or {}) or "chat_template_kwargs" in request
+    extra = request.get("extra_body") or {}
+    return any(k in extra or k in request for k in ("chat_template_kwargs", "reasoning_effort"))
 
 
 def _thinking_probe_done(key: str, ok: bool) -> None:
@@ -711,6 +719,10 @@ async def call_llm(client: Any, retries: int = len(RETRY_DELAYS) + 1, **kwargs: 
     Raises:
         Exception: Постоянная ошибка или последняя временная после исчерпания попыток.
     """
+    # уровень рассуждения клиента смысловых задач (llm_json.reasoning_llm, 28.12.2026)
+    if getattr(client, "reasoning_level", None) and "_reasoning" not in kwargs:
+        kwargs = {**kwargs, "_reasoning": client.reasoning_level}
+    client = getattr(client, "inner_client", client)
     client = getattr(client, "raw_client", client)   # ResilientClient: без вложенных повторов
     kwargs = dict(kwargs)
     key = _server_key(client)
