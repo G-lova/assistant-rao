@@ -102,7 +102,8 @@ class RetryNotMultipliedTest(unittest.TestCase):
             with self.assertRaises(Err) as ctx:
                 asyncio.run(client.chat.completions.create(model="m", messages=[]))
         self.assertTrue(retries_exhausted(ctx.exception))
-        self.assertEqual(len(calls), 2)
+        # 2 попытки + 1 пробный повтор без enable_thinking после первого 503 (не считается попыткой, 28.12.2026)
+        self.assertEqual(len(calls), 3)
 
 
 class FakeResponse:
