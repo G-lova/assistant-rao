@@ -17,7 +17,9 @@ SELECT
     JSON_UNQUOTE(JSON_EXTRACT(x.ai_analysis, '$.facts.accept_date')) AS accept_date,
     JSON_UNQUOTE(JSON_EXTRACT(x.ai_analysis, '$.facts.accept_date_source')) AS accept_date_source,
     JSON_UNQUOTE(JSON_EXTRACT(x.ai_analysis, '$.facts.published_at')) AS published_at,
-    JSON_UNQUOTE(JSON_EXTRACT(x.ai_analysis, '$.facts.customer_inn')) AS fact_customer_inn
+    -- заказчик — по ИКЗ (28.12.2026: в извещениях facts.customer_inn бывал чужим ИНН из блоков требований)
+    COALESCE(JSON_UNQUOTE(JSON_EXTRACT(x.ai_analysis, '$.facts.ikz_parts.customer_inn')),
+             JSON_UNQUOTE(JSON_EXTRACT(x.ai_analysis, '$.facts.customer_inn'))) AS fact_customer_inn
 FROM risk_monitoring_eis_xml_sources x
 JOIN risk_monitoring_eis_archives a ON a.id = x.eis_archive_id
 WHERE x.risk_monitoring_contract_id IN ({ids})
