@@ -49,6 +49,12 @@ async def lifespan(app: FastAPI):
         await open_app_pool()
     except Exception as e:  # noqa: BLE001 — БД недоступна при старте: запросы получат временное соединение
         logger.warning(f"Пул Postgres не создан при старте: {type(e).__name__}: {e}")
+    # проверка всех моделей сервиса — в фоне, запуск не ждёт (28.12.2026); итог — в журнале и GET /health/models
+    import asyncio
+
+    from configs.model_check import check_models
+
+    app.state.models_check = asyncio.create_task(check_models())
     try:
         yield
     finally:
@@ -387,6 +393,20 @@ async def get_experts_rating(
     except Exception as e:
         logger.error(f"Ошибка при получении рейтингов экспертов: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Ошибка при получении рейтингов экспертов: {str(e)}")
+
+
+@app.get("/health/models")
+async def health_models():
+    """Доступность всех моделей, которые использует сервис (минимальный запрос к каждой, 28.12.2026).
+
+    Returns:
+        dict: ``ok`` (все доступны) и ``models`` — по каждой ``role``, ``model``, ``host``, ``ok``, ``status``, ``ms``,
+        ``error``. Ключи не возвращаются.
+    """
+    from configs.model_check import check_models
+
+    results = await check_models()
+    return {"ok": all(r["ok"] for r in results) and bool(results), "models": results}
 
 
 @app.get("/health")
