@@ -541,6 +541,12 @@ def extract_facts(tag: str, body: Dict[str, Any]) -> Dict[str, Any]:
     f["customer_reg_num"] = _first(body, ["regNum"], path_re=r"customer", pred=lambda v: re.fullmatch(r"\d{11}", v))
     f["customer_inn"] = _first(body, ["INN", "inn"], path_re=r"customer")
     f["customer_kpp"] = _first(body, ["KPP", "kpp"], path_re=r"customer")
+    # 28.12.2026: в извещениях первым ИНН по пути «customer» оказывался чужой (9710062939 у 1602 карточек 91
+    # заказчика на проде — из блоков требований/реквизитов, а не сам заказчик). Заказчик закупки — тот, чей ИНН в ИКЗ
+    # (приказ Минфина № 567н): при ИКЗ берём его, путь — только без ИКЗ
+    ikz_inn = (f.get("ikz_parts") or {}).get("customer_inn")
+    if ikz_inn and re.match(r"(epNotification|fcsNotification|purchaseNotice)", tag or ""):
+        f["customer_inn"], f["customer_kpp"] = ikz_inn, (f.get("ikz_parts") or {}).get("customer_kpp")
     f["supplier_inn"] = _first(body, ["INN", "inn"], path_re=r"supplier|participant|winner")
     f["supplier_name"] = _first(body, ["fullName", "shortName", "organizationName"], path_re=r"supplier|participant|winner")
     mod = [v for p, k, v in walk(body) if k == "modification" and isinstance(v, (dict, list))]

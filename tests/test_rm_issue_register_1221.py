@@ -63,3 +63,19 @@ class NoticeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoticeCustomerByIkzTest(unittest.TestCase):
+    """Заказчик извещения — по ИКЗ, а не первый ИНН по пути «customer» (28.12.2026, запрос 1 на проде)."""
+
+    def test_ikz_wins(self):
+        from risk_monitoring import xml_events as xe
+
+        xml = ('<ns3:export xmlns:ns3="http://zakupki.gov.ru/oos/export/1"><ns3:epNotificationEF2020>'
+               '<commonInfo><purchaseNumber>0372100021926000001</purchaseNumber></commonInfo>'
+               '<customerRequirementsInfo><customerRequirementInfo><guaranteeAccount><INN>9710062939</INN>'
+               '</guaranteeAccount><IKZ>263781020732778100100100010010000244</IKZ></customerRequirementInfo>'
+               '</customerRequirementsInfo></ns3:epNotificationEF2020></ns3:export>').encode()
+        tag, _, body = xe.parse_xml(xml)
+        f = xe.extract_facts(tag, body)
+        self.assertEqual(f["customer_inn"], "7810207327")
