@@ -1294,6 +1294,13 @@ class CloudStorageParser(EISSoapMixin):
                 
                 # Читаем контент
                 content = await resp.read()
+                # новый механизм файлов ЕИС (Альбом ТФФ 17.0, п. 5.2): ошибка приходит с HTTP 200 и JSON
+                # {"status": "ERROR"} — это не файл
+                from risk_monitoring.eis_filestore import error_message as eis_error
+                err = eis_error(content, resp.headers.get("Content-Type", ""))
+                if err:
+                    logger.info(f"Ошибка скачивания файла ЕИС: {err} ({url[:120]})")
+                    return {"status": "error", "error": f"ЕИС: {err}"}
 
                 # Определяем имя файла
                 if original_filename:
