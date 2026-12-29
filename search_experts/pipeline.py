@@ -745,17 +745,10 @@ class RatingPipeline:
         Returns:
             dict: Словарь вида {expert_id: rating}, где rating — float, округлённый до 2 знаков.
         """    
-        import math
-        
-        if hasattr(data, 'to_dict'):
-            ratings = data.set_index('expert_id')['criterion_rating'].round(2).to_dict()
-            # Заменяем nan на None
-            return {
-                k: (None if (isinstance(v, float) and math.isnan(v)) else v)
-                for k, v in ratings.items()
-            }
-        else:
-            return {}
+        # логика — в лёгком модуле без тяжёлых зависимостей пайплайна (проверяется unittest)
+        from search_experts.rating_dict import to_rating_dict
+
+        return to_rating_dict(data)
 
 
     async def get_experts_rating(self, sql_file_path: str, start_date, end_date):
